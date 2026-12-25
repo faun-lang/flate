@@ -21,29 +21,37 @@ For data that only your own programs read,
 
 ## Decisions
 
-- **The format is an argument,** since the three differ only in what surrounds
-  the same data. It is never guessed: the text `x^` is also a zlib header.
-- **A level is a name, not a number.** From 1 to 9 most levels differ little,
-  and a number means something else in each library. There are four, for the
-  four reasons to choose one.
-- **Everything is checked.** A wrong checksum or size and bytes left over are
-  errors. Where data goes on after the stream, `decompress_prefix` returns the
-  rest.
-- **Untrusted input needs a limit.** A small input can decompress to a thousand
-  times its size, so `decompress_with_limit` stops at the number of bytes that
-  you choose.
-- **A path in an archive cannot lead outside.** `unzip` rejects an archive with
-  an absolute path or a `..`, and one whose entries share bytes, as they do in
-  one built to fill a disk. A program that writes entries to a disk must still
-  decide what to do with links.
-- **Entries are decompressed when their data is asked for.** Listing a large
-  archive is cheap, one damaged entry does not hide the others, and an entry
-  moves to another archive without being compressed again.
-- **There is no strategy to choose.** zlib has one for filtered images, where
-  short matches take more bits than what they stand for. Here every match is
-  weighed against its literals, so such data needs no setting.
-- **The same input gives the same output.** No time is written unless you set
-  one.
+You always pass the format, because the formats differ only in what surrounds
+the same compressed data, and guessing can go wrong. For example, the text `x^`
+is also a valid zlib header.
+
+There are four compression levels, and each has a name. Many libraries number
+their levels from 1 to 9 instead, but most of those differ little, and the same
+number means something else in each library.
+
+A wrong checksum, a wrong size or extra bytes at the end are errors, except that
+a gzip file may end in zeros. If more data follows the stream, use
+`decompress_prefix`, which returns the rest.
+
+A small input can decompress to a thousand times its size. For input you don't
+trust, use `decompress_with_limit`, which returns an error if there are more
+bytes than you allow.
+
+`unzip` rejects an archive if a path in it is absolute or contains `..`. It also
+rejects one with entries that share bytes, which is a way to build a small
+archive that fills a disk. If your program writes entries to a disk, you still
+have to decide what to do with links.
+
+An entry is decompressed when you ask for its data. Listing a large archive is
+cheap, you can still read the other entries if one is damaged, and you can copy
+an entry to another archive without compressing it again.
+
+zlib has a setting for filtered images, where short matches can take more bits
+than the bytes they replace. This library estimates both sizes for each match
+and only uses the match if it's smaller, so it doesn't need that setting.
+
+The same input always gives the same output. The library only writes a time if
+you set one.
 
 The library takes and returns whole values, so it does not stream data larger
 than memory. It also leaves out preset dictionaries, encrypted archives, and
