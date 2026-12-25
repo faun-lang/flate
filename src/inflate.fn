@@ -11,24 +11,25 @@ import symbols {
 
 export {inflate, DecompressError}
 
-# Why compressed data was rejected.
+# The reason that compressed data was rejected.
 DecompressError = [
   # The input ends before the data does.
   Truncated,
-  # The input does not start as its format does, or sets a flag that the format
-  # reserves.
+  # The input does not start with a valid header for its format, or sets a flag
+  # that the format reserves.
   InvalidHeader,
   # A zlib stream was compressed with a dictionary, which is not supported.
   NeedsDictionary,
-  # A block has the reserved type, or gives a size that its check denies.
+  # A block has the reserved type, or a size that does not match its check.
   InvalidBlock,
-  # A Huffman code is not described properly, or the data has none of its codes.
+  # A Huffman code is not described properly, or some of the data does not match
+  # any code.
   InvalidCode,
   # A match starts before the first byte.
   InvalidDistance,
-  # The checksum is not the data's.
+  # The checksum does not match the data.
   ChecksumMismatch,
-  # The size after the data is not the data's.
+  # The size stored after the data does not match the data.
   SizeMismatch,
   # Other bytes follow the data.
   TrailingData,
@@ -45,7 +46,7 @@ inflate(input, start, limit) -> (
   Ok((out, (end + 7) / 8))
 )
 
-# What stays the same throughout a stream. `end` counts bits.
+# The values that stay the same throughout a stream. `end` is in bits.
 Stream = {input: List(U8), end: Nat, limit: Nat}
 
 blocks : (Stream, Nat, List(U8)) -> Result((List(U8), Nat), DecompressError)
@@ -92,7 +93,7 @@ codes_of(literals, distances) -> Ok({
 fixed : Result(Codes, [InvalidCode])
 fixed = codes_of(fixed_literals, fixed_distances)
 
-# The codes at the front of a block, and where its symbols start.
+# The codes at the front of a block, and the position where its symbols start.
 read_codes : (Stream, Nat) -> Result((Codes, Nat), DecompressError)
 read_codes(stream, at) -> (
   sizes = take(stream, at, 14)?
@@ -111,7 +112,7 @@ read_codes(stream, at) -> (
     stream, code, at + length_count * 3, literal_count + distance_count, []
   )?
   (literals, distances) = lengths.split_at(literal_count)
-  # A block that cannot say where it ends.
+  # The block has no code for the symbol that ends it.
   if literals.get(256) == Ok(0) return Error(InvalidCode)
   Ok((codes_of(literals, distances)?, at))
 )
@@ -168,7 +169,8 @@ read_range(word, used, {base, extra}) ->
   (base + bits(word >> used, extra), used + extra)
 
 # Appends the `length` bytes from `distance` back. A match longer than its
-# distance repeats, and what it has written so far repeats as well.
+# distance repeats the last `distance` bytes, so each step can copy twice as
+# many as the one before.
 copy : (List(U8), Nat, Nat) -> List(U8)
 copy(out, distance, length) -> (
   start = out.size() - distance

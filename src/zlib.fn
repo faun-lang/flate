@@ -9,7 +9,7 @@ export {write_zlib, read_zlib}
 
 write_zlib : (List(U8), Level) -> List(U8)
 write_zlib(data, level) -> (
-  # Which level it was, and what makes the header a multiple of 31.
+  # The level, and the bits that make the header a multiple of 31.
   flags = level is (
     Stored then 0x01
     Fastest then 0x01

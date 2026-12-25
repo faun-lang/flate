@@ -40,34 +40,38 @@ expect (
 )
 expect unzip("plain text".to_utf8()) == Error(NotZip)
 
-# Why an archive was rejected.
+# The reason that an archive was rejected.
 UnzipError = [
-  # The input does not end as an archive does. It may be cut short.
+  # The input does not have the record that ends an archive. It may be cut
+  # short.
   NotZip,
   # The archive is one part of several.
   Split,
-  # The list of entries is not where the archive says, or has another size.
+  # The list of entries does not match the position or the size that the archive
+  # gives for it.
   InvalidDirectory,
   # The entry is encrypted.
   Encrypted(Str),
-  # An entry's data is not where the archive says, or has another path there.
+  # An entry's data is not at the position that the archive gives, or has a
+  # different path there.
   InvalidEntry(Str),
-  # The path is empty, absolute, or has a `..`, or a zero byte.
+  # The path is empty, absolute or too long, or has a `..` or a zero byte.
   InvalidPath(Str),
-  # Two entries share bytes. This is the later one.
+  # Two entries share bytes. This is the path of the later one.
   Overlap(Str),
 ]
 
-# Why an entry's data could not be read.
+# The reason that an entry's data could not be read.
 DataError = [
-  # The data is compressed with the method of this number in the format.
+  # The data is compressed with another method, which has this number in the
+  # format.
   UnsupportedMethod(Nat),
   # The data is damaged.
   Corrupt(DecompressError),
 ]
 
-# What an entry is. The data of a link is the path it leads to, which can be
-# outside the archive.
+# The kind of an entry. The data of a link is the path that it leads to, which
+# can be outside the archive.
 Kind = [File, Directory, Link]
 
 # A file, a directory or a link in an archive.
@@ -110,7 +114,7 @@ Entry : {
   expect Entry.file("a.txt", "hello".to_utf8(), Default).map(.path()) == Ok("a.txt")
   expect Entry.file("../a.txt", [], Default) == Error(InvalidPath("../a.txt"))
 
-  # Returns a directory. An archive need not have one for each folder that its
+  # Returns a directory. An archive does not need one for each folder that its
   # files are in.
   #
   # The path is as for `Entry.file`, and may end in `/`.
@@ -160,31 +164,31 @@ Entry : {
   expect Entry.file("a.txt", "hello".to_utf8(), Default).map(.data())
     == Ok(Ok("hello".to_utf8()))
 
-  # Returns how many bytes `data` has.
+  # Returns the number of bytes in the data.
   #
-  # The archive says so, and `data` fails if it is not true. Check it first when
-  # the archive is not trusted.
+  # This is the size given in the archive, and `data` fails if it is wrong. For
+  # an archive that you don't trust, check it before you call `data`.
   size : Entry -> Nat
   size(Entry({size, *})) -> size
   expect Entry.file("a.txt", "hello".to_utf8(), Default).map(.size()) == Ok(5)
 
-  # Returns how many bytes the data takes in the archive.
+  # Returns the number of bytes that the data takes in the archive.
   compressed_size : Entry -> Nat
   compressed_size(Entry({compressed, *})) -> compressed.size()
   expect Entry.file("a.txt", List.repeat('a', 100), Default).map(.compressed_size())
     == Ok(5)
 
-  # Returns when the entry was last changed.
+  # Returns the time that the entry was last changed.
   #
-  # Some archives only have the local time where they were made, in steps of two
-  # seconds. It is returned as if it were UTC.
+  # Some archives only have the local time of the place where they were made, in
+  # steps of two seconds. That time is returned as if it were UTC.
   modified : Entry -> Result(Timestamp, [Missing])
   modified(Entry({modified, *})) -> modified
 
-  # Sets when the entry was last changed, rounded down to the second.
+  # Sets the time that the entry was last changed, rounded down to the second.
   #
-  # The format has times from 1901 to 2107, and those after 2038 only in steps of
-  # two seconds. Any other is left out of the archive.
+  # The format can store times from 1901 to 2107, but those after 2038 only in
+  # steps of two seconds. Any other time is left out of the archive.
   with_modified : (Entry, Timestamp) -> Entry
   with_modified(Entry(entry), time) ->
     Entry({modified: Ok(Timestamp.of_unix_seconds(seconds_of(time))), *entry})
@@ -206,8 +210,8 @@ Entry : {
   # Returns whether two entries are the same, compressed data included.
   equals : (Entry, Entry) -> Bool
 
-  # Returns the fields as Faun source writes them, with the time in seconds after
-  # the Unix epoch.
+  # Returns the fields as they are written in Faun source, with the time in
+  # seconds after the Unix epoch.
   inspect : Entry -> Str
   inspect(Entry(entry)) -> (
     fields = {
@@ -228,7 +232,7 @@ Entry : {
   ) == Ok(True)
 )
 
-# The entry's data, after what a program reads that has no directory.
+# The entry's data, after a header for programs that do not read the directory.
 local_part : Entry -> List(U8)
 local_part(entry is Entry({compressed, size, *})) -> (
   sizes = if is_large(entry) then [size, compressed.size()] else []
@@ -266,7 +270,7 @@ directory_part(entry is Entry({kind, permissions, compressed, size, *}), offset)
     .concat(extra)
 )
 
-# Whether a size does not fit its field.
+# Returns whether a size does not fit its field.
 is_large : Entry -> Bool
 is_large(Entry({compressed, size, *})) -> compressed.size().max(size) >= large
 
@@ -293,12 +297,13 @@ common_fields(entry is Entry(fields), name_size, extra_size) -> (
     .flat_map(|(value, count)| little_endian(value, count))
 )
 
-# The path as an archive has it.
+# The path as it is written in an archive.
 name_of : Entry -> List(U8)
 name_of(Entry({path, kind, *})) ->
   path.to_utf8().concat(if kind == Directory then ['/'] else [])
 
-# What a field of four bytes says when the number is in an extra field of eight.
+# The value of a field of four bytes when the number is in an extra field of
+# eight.
 large : Nat
 large = 0xffffffff
 
@@ -339,7 +344,7 @@ digits : (List(U8), Nat, Nat) -> Nat
 digits(text, at, count) -> Nat.from_utf8(text.slice(at, count)).ok_or(0)
 
 # The time and the date of MS-DOS, in which years start at 1980. The first
-# moment stands for none.
+# moment of 1980 means that there is no time.
 to_dos_time : Result(Timestamp, [Missing]) -> (Nat, Nat)
 to_dos_time(Error(_)) -> (0, 0x21)
 to_dos_time(Ok(time)) -> (
@@ -402,8 +407,8 @@ expect find_extra(extra_fields(Ok(Timestamp.of_unix_seconds(5)), [7]), 0x5455)
   == Ok([1, 5, 0, 0, 0])
 expect find_extra([1, 0, 9], 1) == Error(Missing)
 
-# What follows the directory: its size, where it starts, and how many entries it
-# has. Where these do not fit, a longer record comes first.
+# The record after the directory, with its size, its start and its number of
+# entries. If these do not fit, a longer record comes first.
 end_of_archive : (Nat, Nat, Nat) -> List(U8)
 end_of_archive(count, size, start) -> (
   is_large = count >= many | size >= large | start >= large
@@ -413,7 +418,7 @@ end_of_archive(count, size, start) -> (
       .concat([45, 3, 45, 0])
       .concat(List.repeat(0, 8))
       .concat([count, count, size, start].flat_map(|value| little_endian(value, 8)))
-      # Where that record is, on disk 0 of 1.
+      # The position of the longer record, on disk 0 of 1.
       .concat([0x50, 0x4b, 6, 7, 0, 0, 0, 0])
       .concat(little_endian(start + size, 8))
       .concat([1, 0, 0, 0])
@@ -425,7 +430,8 @@ end_of_archive(count, size, start) -> (
     .concat([0, 0])
 )
 
-# Where the directory is. The archive's own positions count from `offset`.
+# The position of the directory. Positions given in the archive count from
+# `offset`.
 End = {count: Nat, size: Nat, start: Nat, offset: Nat}
 
 find_end : List(U8) -> Result(End, UnzipError)
@@ -469,7 +475,7 @@ search_end(input, at, left) -> (
 # An entry's bytes, from its first to the one after its last.
 Span = {start: Nat, end: Nat, path: Str}
 
-# Reads the directory. `files` is what comes before it.
+# Reads the directory. `files` has the bytes before it.
 read_entries : (List(U8), Nat, List(U8), Nat, List(Entry), List(Span)) ->
   Result(List(Entry), UnzipError)
 read_entries(_, _, directory, 0, entries, spans) -> (
@@ -526,7 +532,7 @@ read_entry(files, offset, directory) -> (
     permissions: if has_permissions then Ok(attributes % 512) else Error(Missing),
     modified: read_time(directory, extra),
     method: number(directory, 10, 2),
-    # How to read some other methods.
+    # Some other methods need these flags to be read.
     method_flags: flags & 6,
     checksum: U32.wrap(number(directory, 16, 4)),
     size,
@@ -558,7 +564,7 @@ read_time(directory, extra) -> find_extra(extra, 0x5455) is (
 )
 
 # A name is in UTF-8, or else in the characters of the first IBM PC. Many
-# programs write UTF-8 without saying so.
+# programs write UTF-8 without setting the flag for it.
 decode : List(U8) -> Str
 decode(name) -> Str.from_utf8(name).ok_or(name.map(pc_character).join(""))
 expect decode("é".to_utf8()) == "é"
@@ -569,7 +575,7 @@ pc_character(byte) ->
   if byte < 128 then Str.from_ascii([byte]).ok_or("")
   else pc_characters.get(byte.to_nat() - 128).ok_or("\u{a0}")
 
-# Those from 128 to 254.
+# The characters of the first IBM PC from 128 to 254.
 pc_characters : List(Str)
 pc_characters = [
   "Ç ü é â ä à å ç ê ë è ï î ì Ä Å É æ Æ ô ö ò û ù ÿ Ö Ü ¢ £ ¥ ₧ ƒ",

@@ -4,18 +4,18 @@ import bits {peek, bit_width}
 
 export {Match, Block, Effort, Chains}
 
-# A match, and how many literals come before it.
+# A match, and the number of literals before it.
 Match = {literals: Nat, length: Nat, distance: Nat}
 
-# The matches from where a block starts. After the last are literals, up to
-# `end`.
+# The matches from where a block starts. The bytes after the last match, up to
+# `end`, are literals.
 Block = {matches: List(Match), end: Nat}
 
-# How much to search. A search tries up to `tries` places, and ends at a match
-# of `nice` bytes. A match of `lazy` bytes is taken, where a shorter one waits
-# for a longer one at the next position, which is searched for less when the
-# match has `good` bytes. `is_sparse` leaves out positions that are unlikely to
-# be worth their time.
+# The limits of a search. It tries up to `tries` places, and ends at a match of
+# `nice` bytes. After a match shorter than `lazy` bytes, it also looks for a
+# longer one at the next position, with a quarter of the tries if the match has
+# `good` bytes. `is_sparse` skips positions that are unlikely to be worth
+# searching.
 Effort = {tries: Nat, nice: Nat, lazy: Nat, good: Nat, is_sparse: Bool}
 
 window : Nat
@@ -24,8 +24,8 @@ window = 32768
 longest_match : Nat
 longest_match = 258
 
-# More symbols share their code's description, and fewer have a code that suits
-# them better.
+# In a larger block, more symbols share the cost of describing the codes. In a
+# smaller one, the codes fit the data better.
 block_symbols : Nat
 block_symbols = 16384
 
@@ -34,9 +34,10 @@ Found = {length: Nat, distance: Nat}
 none : Found
 none = {length: 0, distance: 0}
 
-# The latest position with each hash, and for each position the one before it
-# with the same hash. They count from 1, and 0 is none. The positions below
-# `next` are entered. Bounds of `input.size()` keep positions in a machine word.
+# `heads` has the latest position with each hash, and `previous` has, for each
+# position, the one before it with the same hash. Positions count from 1, and 0
+# means none. Those below `next` have been added. Bounds of `input.size()` keep
+# positions in a machine word.
 Chains : {
   input: List(U8),
   effort: Effort,
@@ -66,8 +67,8 @@ Chains : {
   block(Chains(chains), at, literal_cost) ->
     Chains({literal_cost, *chains}).search(at, at, [], 0)
 
-  # `anchor` is the end of the last match, and `count` how many symbols there
-  # are before it.
+  # `anchor` is the end of the last match, and `count` is the number of symbols
+  # before it.
   search : (Chains, Nat, Nat, List(Match), Nat) -> (Block, Chains)
   search(chains, at, anchor, matches, count) -> (
     size = chains.input.size()
@@ -116,8 +117,8 @@ Chains : {
   fields(Chains({input, effort, previous, literal_cost, *})) ->
     {input, effort, previous, literal_cost}
 
-  # Enters the positions up to `at`, and returns the place before it with the
-  # same hash.
+  # Adds the positions up to `at`, and returns the place before it with the same
+  # hash.
   enter : (Chains, Nat) -> (Nat, Chains)
   enter(Chains({input, effort, log, heads, previous, next, literal_cost}), at) -> (
     key = hash(input, next, log)
@@ -139,14 +140,15 @@ Chains : {
     Chains({next: chains.next.max(at).min(chains.input.size()), *chains})
 )
 
-# Whether a match takes fewer bits than its literals. The extra bits after a
-# distance's code are two fewer than its width, and the two codes take about ten.
-# They take less in data as regular as literals of under two bits make it.
+# Returns whether a match is likely to take fewer bits than its literals. The
+# extra bits after a distance's code are two fewer than its width, and the two
+# codes take about ten. A literal counts as at least two bits, since in data
+# with cheaper literals the match's codes are shorter as well.
 pays : (Found, Nat) -> Bool
 pays({length, distance}, literal_cost) ->
   distance > 0 & length * literal_cost.max(200) > 100 * (8 + bit_width(distance))
 
-# The top `log` bits of a product that depend on three bytes.
+# A hash of three bytes, from the top `log` bits of a product.
 hash : (List(U8), Nat, Nat) -> Nat
 hash(input, at, log) ->
   (((peek(input, at * 8) << 40) * 0xcf1bbcdcb7a56463) >> (64 - log)).to_nat()
@@ -160,9 +162,10 @@ best_of(_, 0, _, best) -> best
 best_of(_, _, 0, best) -> best
 best_of(range is {input, previous, at, most, nice}, place, tries, best) -> (
   from = place - 1
-  # Older places have given way to newer ones.
+  # Newer places have replaced those from more than a window ago.
   if from >= at | from + window <= at return best
-  # A longer match also has the three bytes that end after the best one.
+  # A longer match must also match the three bytes that end just after the best
+  # one.
   end = best.length - 2
   length =
     if (load(input, from + end) ^ load(input, at + end)) << 40 != 0 then 0
@@ -172,7 +175,7 @@ best_of(range is {input, previous, at, most, nice}, place, tries, best) -> (
   else best_of(range, previous.get(from % window).ok_or(0), tries - 1, best)
 )
 
-# How many bytes from `from` and from `at` on are equal, up to `most`.
+# The number of bytes that are equal from `from` and from `at` on, up to `most`.
 matching : (List(U8), Nat, Nat, Nat, Nat) -> Nat
 matching(input, from, at, count, most) -> (
   if count >= most return most
