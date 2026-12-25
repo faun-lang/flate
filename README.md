@@ -60,16 +60,16 @@ The time this library takes as a multiple of the time that
 [flate2](https://docs.rs/flate2) takes with its default backend, or
 [zip](https://docs.rs/zip) for archives, so below 1 is faster. The
 [benchmarks](https://github.com/faun-lang/benchmarks) repository has the
-programs, in `libraries/flate`.
+programs, in `libraries/flate`. Rust is built with link-time optimization.
 
 | Work                 | Server log | Words | Image rows |
 | -------------------- | ---------: | ----: | ---------: |
-| Decompress           |       1.2x |  1.3x |       1.1x |
-| Compress, `Fastest`  |       1.9x |  3.0x |       2.8x |
-| Compress, `Default`  |       0.7x |  1.3x |       1.8x |
-| Compress, `Smallest` |       1.2x |  1.3x |       2.0x |
+| Decompress           |       1.0x |  1.4x |       1.3x |
+| Compress, `Fastest`  |       2.3x |  3.3x |       3.2x |
+| Compress, `Default`  |       0.7x |  1.4x |       2.1x |
+| Compress, `Smallest` |       1.2x |  1.3x |       1.9x |
 | Read an archive      |       1.6x |       |            |
-| Write an archive     |       1.1x |       |            |
+| Write an archive     |       0.9x |       |            |
 
 The output is not the same size. `Fastest` searches more than flate2's level 1,
 and its output is 10% to 17% smaller. That of `Default` is 6% smaller for the
