@@ -3,7 +3,11 @@
 # Import `flate.gzip` to read or write a gzip file's name and time, and
 # `flate.zip` for archives.
 
-package {uses: {hashes: "../../hashes/src/hashes"}}
+package {
+  uses: {
+    hashes: "https://github.com/faun-lang/hashes/releases/download/v0.1.0/G4vkKFJyiupnPkzn7DtqCGqRYoa2wavdbcReVWbMCvmv.tar.zst"
+  },
+}
 
 import deflate {deflate, Level}
 import gzip
