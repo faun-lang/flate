@@ -16,6 +16,12 @@ import symbols {
 
 export {deflate, Level}
 
+# How long to look for ways to make the data smaller.
+#
+# - `Stored` does not compress.
+# - `Fastest` is for data that is sent or read once.
+# - `Default` suits most data.
+# - `Smallest` is for data that is compressed once and read often.
 Level = [Stored, Fastest, Default, Smallest]
 
 deflate : (List(U8), Level) -> List(U8)

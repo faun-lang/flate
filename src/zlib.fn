@@ -21,15 +21,15 @@ write_zlib(data, level) -> (
 )
 
 # The data of the stream at the front, and the bytes after the stream.
-read_zlib : (List(U8), Nat) -> Result({data: List(U8), rest: List(U8)}, DecompressError)
+read_zlib : (List(U8), Nat) -> Result((List(U8), List(U8)), DecompressError)
 read_zlib(input, limit) -> (
   input is [method, flags, *] else return Error(Truncated)
   is_deflate = (method & 15) == 8 & method >> 4 <= 7
   if !is_deflate | (method.to_nat() * 256 + flags.to_nat()) % 31 != 0 return
-    Error(BadHeader)
+    Error(InvalidHeader)
   if (flags & 32) != 0 return Error(NeedsDictionary)
   (data, end) = inflate(input, 2, limit)?
   input.drop(end) is [a, b, c, d, *rest] else return Error(Truncated)
   if U32.of_be_bytes(a, b, c, d) != adler32(data) return Error(ChecksumMismatch)
-  Ok({data, rest})
+  Ok((data, rest))
 )

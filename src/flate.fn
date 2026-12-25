@@ -2,15 +2,12 @@
 #
 # Import `flate.gzip` to read or write a gzip file's name and time, and
 # `flate.zip` for archives.
-#
-# Written in the most natural Faun spelling: where that runs slowly, the
-# compiler has a bug to fix.
 
 package {uses: {hashes: "../../hashes/src/hashes"}}
 
 import deflate {deflate, Level}
 import gzip
-import gzip {Header, compress: compress_gzip, members, read_member}
+import gzip {Header, compress: compress_gzip, decompress_members, decompress_member}
 import inflate {inflate, DecompressError}
 import zip
 import zlib {write_zlib, read_zlib}
@@ -61,15 +58,15 @@ decompress(input, format) -> decompress_with_limit(input, format, unlimited)
 expect decompress([0x4b, 0x84, 0x03, 0x00], Deflate) == Ok("aaaaaaaaaa".to_utf8())
 expect decompress([0x4b, 0x84, 0x03], Deflate) == Error(Truncated)
 expect decompress([0x4b, 0x84, 0x03, 0x00, 7], Deflate) == Error(TrailingData)
-expect decompress("plain text".to_utf8(), Gzip) == Error(BadHeader)
+expect decompress("plain text".to_utf8(), Gzip) == Error(InvalidHeader)
 
 # Returns the data that was compressed, or `Error(TooBig)` if it is more than
 # `limit` bytes.
 decompress_with_limit : (List(U8), Format, Nat) -> Result(List(U8), DecompressError)
 decompress_with_limit(input, Gzip, limit) ->
-  members(input, limit).map(.flat_map(.data))
+  decompress_members(input, limit).map(.flat_map(.data))
 decompress_with_limit(input, format, limit) -> (
-  {data, rest} = decompress_prefix(input, format, limit)?
+  (data, rest) = decompress_prefix(input, format, limit)?
   if rest.is_empty() then Ok(data) else Error(TrailingData)
 )
 expect decompress_with_limit([0x4b, 0x84, 0x03, 0x00], Deflate, 10)
@@ -82,17 +79,17 @@ expect decompress_with_limit([0x4b, 0x84, 0x03, 0x00], Deflate, 9) == Error(TooB
 # This reads a stream inside another format. It reads only the first member of a
 # gzip file.
 decompress_prefix : (List(U8), Format, Nat) ->
-  Result({data: List(U8), rest: List(U8)}, DecompressError)
+  Result((List(U8), List(U8)), DecompressError)
 decompress_prefix(input, format, limit) -> format is (
   Deflate then (
     (data, end) = inflate(input, 0, limit)?
-    Ok({data, rest: input.drop(end)})
+    Ok((data, input.drop(end)))
   )
   Zlib then read_zlib(input, limit)
-  Gzip then read_member(input, limit).map(|(member, rest)| {data: member.data, rest})
+  Gzip then decompress_member(input, limit).map(|(member, rest)| (member.data, rest))
 )
 expect decompress_prefix([0x4b, 0x84, 0x03, 0x00, 7, 8], Deflate, 100)
-  == Ok({data: "aaaaaaaaaa".to_utf8(), rest: [7, 8]})
+  == Ok(("aaaaaaaaaa".to_utf8(), [7, 8]))
 
 # More than any memory.
 unlimited : Nat
@@ -122,15 +119,15 @@ expect [Deflate, Zlib, Gzip].all(|format| (
   )
 ))
 
-expect decompress([0x07], Deflate) == Error(BadBlock)
-expect decompress([1, 2, 0, 0xfd, 0xfe, 'h', 'i'], Deflate) == Error(BadBlock)
-expect decompress([0x4b, 0x04, 0x13, 0x00], Deflate) == Error(BadDistance)
+expect decompress([0x07], Deflate) == Error(InvalidBlock)
+expect decompress([1, 2, 0, 0xfd, 0xfe, 'h', 'i'], Deflate) == Error(InvalidBlock)
+expect decompress([0x4b, 0x04, 0x13, 0x00], Deflate) == Error(InvalidDistance)
 
 # What zlib writes for "hello".
 expect (
   hello = [0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15]
   decompress(hello, Zlib) == Ok("hello".to_utf8())
     & decompress(hello.set(12, 0x16), Zlib) == Error(ChecksumMismatch)
-    & decompress(hello.set(1, 0x9d), Zlib) == Error(BadHeader)
+    & decompress(hello.set(1, 0x9d), Zlib) == Error(InvalidHeader)
     & decompress(hello.set(1, 0xbb), Zlib) == Error(NeedsDictionary)
 )

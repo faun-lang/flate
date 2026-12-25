@@ -4,7 +4,7 @@ import hashes {crc32}
 import deflate {deflate, Level}
 import inflate {inflate, DecompressError}
 
-export {compress, members, Member, Header, read_member}
+export {compress, decompress_members, decompress_member, Member, Header}
 
 # Compresses the bytes to a gzip file with one member.
 compress : (List(U8), Header, Level) -> List(U8)
@@ -14,7 +14,7 @@ compress(data, header, level) -> write_header(header, level)
   .concat(little_endian(U32.wrap(data.size())))
 expect (
   header = Header.empty.with_name("a.txt".to_utf8())
-  members(compress("hi".to_utf8(), header, Default), 100)
+  decompress_members(compress("hi".to_utf8(), header, Default), 100)
     == Ok([{header, data: "hi".to_utf8()}])
 )
 
@@ -22,8 +22,13 @@ expect (
 #
 # Fails with `TooBig` if they have more than `limit` bytes of data together.
 # Zeros after the last member are ignored.
-members : (List(U8), Nat) -> Result(List(Member), DecompressError)
-members(input, limit) -> read_more(input, limit, [])
+decompress_members : (List(U8), Nat) -> Result(List(Member), DecompressError)
+decompress_members(input, limit) -> read_more(input, limit, [])
+expect (
+  hi = compress("hi".to_utf8(), Header.empty, Default)
+  decompress_members(hi.concat(hi), 100).map(.map(.data))
+    == Ok(["hi".to_utf8(), "hi".to_utf8()])
+)
 
 # One of the compressed files that are joined in a gzip file.
 Member = {header: Header, data: List(U8)}
@@ -67,7 +72,7 @@ Header : {
   # leaves the field missing.
   with_modified : (Header, Timestamp) -> Header
   with_modified(Header(header), time) -> (
-    seconds = time.to_unix_nanoseconds() / 1000000000
+    seconds = seconds_of(time)
     modified = Nat.from_int(seconds) is (
       Ok(count) if count > 0 & count < 1 << 32 then
         Ok(Timestamp.of_unix_seconds(seconds))
@@ -106,12 +111,24 @@ Header : {
 
   # Returns whether two headers have the same fields.
   equals : (Header, Header) -> Bool
+
+  # Returns the fields as Faun source writes them, with the time in seconds after
+  # the Unix epoch.
+  inspect : Header -> Str
+  inspect(Header({name, modified, comment, extra})) -> (
+    fields = {name, modified: modified.map(seconds_of), comment, extra}
+    "Header(${fields})"
+  )
+  expect Header.empty
+    .with_modified(Timestamp.of_unix_seconds(9))
+    .inspect()
+    .ends_with("modified: Ok(9), name: Error(Missing)})")
 )
 
 write_header : (Header, Level) -> List(U8)
 write_header(Header({name, modified, comment, extra}), level) -> (
   flags = flag(extra, 4) | flag(name, 8) | flag(comment, 16)
-  seconds = modified.map(|time| time.to_unix_nanoseconds() / 1000000000).ok_or(0)
+  seconds = modified.map(seconds_of).ok_or(0)
   # Says that the level was the slowest or the fastest.
   speed = level is (
     Smallest then 2
@@ -126,6 +143,9 @@ write_header(Header({name, modified, comment, extra}), level) -> (
     .concat(name.map(.append(0)).ok_or([]))
     .concat(comment.map(.append(0)).ok_or([]))
 )
+
+seconds_of : Timestamp -> Int
+seconds_of(time) -> time.to_unix_nanoseconds() / 1000000000
 
 before_zero : List(U8) -> List(U8)
 before_zero(text) -> text.keep_while(|byte| byte != 0)
@@ -147,7 +167,7 @@ little_endian(word) -> (
 
 read_more : (List(U8), Nat, List(Member)) -> Result(List(Member), DecompressError)
 read_more(input, limit, found) -> (
-  (member, rest) = read_member(input, limit)?
+  (member, rest) = decompress_member(input, limit)?
   found = found.append(member)
   if rest.all(|byte| byte == 0) return Ok(found)
   if !starts_member(rest) return Error(TrailingData)
@@ -162,9 +182,12 @@ starts_member(input) -> input is (
   [first, second, *] then first == 0x1f & second == 0x8b
 )
 
-# The member at the front, and the bytes after it.
-read_member : (List(U8), Nat) -> Result((Member, List(U8)), DecompressError)
-read_member(input, limit) -> (
+# Returns the member at the front of the input, and the bytes after it. Fails
+# with `TooBig` if the member has more than `limit` bytes of data.
+#
+# This reads a member at a time from a large file, or one inside another format.
+decompress_member : (List(U8), Nat) -> Result((Member, List(U8)), DecompressError)
+decompress_member(input, limit) -> (
   (header, compressed) = read_header(input)?
   (data, end) = inflate(compressed, 0, limit)?
   compressed.drop(end) is [a, b, c, d, e, f, g, h, *rest] else return Error(Truncated)
@@ -172,13 +195,18 @@ read_member(input, limit) -> (
   if U32.of_le_bytes(e, f, g, h) != U32.wrap(data.size()) return Error(SizeMismatch)
   Ok(({header, data}, rest))
 )
+expect (
+  hi = compress("hi".to_utf8(), Header.empty, Default)
+  decompress_member(hi.append(7), 100)
+    == Ok(({header: Header.empty, data: "hi".to_utf8()}, [7]))
+)
 
 read_header : List(U8) -> Result((Header, List(U8)), DecompressError)
 read_header(input) -> (
-  if !starts_member(input) return Error(BadHeader)
+  if !starts_member(input) return Error(InvalidHeader)
   input is [_, _, method, flags, a, b, c, d, _, _, *fields] else return Error(Truncated)
   # Deflate is the only method, and three flags are reserved.
-  if method != 8 | (flags & 0xe0) != 0 return Error(BadHeader)
+  if method != 8 | (flags & 0xe0) != 0 return Error(InvalidHeader)
   seconds = U32.of_le_bytes(a, b, c, d)
   modified =
     if seconds == 0 then Error(Missing)
@@ -221,22 +249,24 @@ hello = [
   0xa6, 0x10, 0x36, 5, 0, 0, 0,
 ]
 
-expect members(hello, 5) == Ok([{header: Header.empty, data: "hello".to_utf8()}])
+expect decompress_members(hello, 5)
+  == Ok([{header: Header.empty, data: "hello".to_utf8()}])
 expect [
-  (hello.set(0, 0x1e), BadHeader),
-  (hello.set(2, 7), BadHeader),
-  (hello.set(3, 0x20), BadHeader),
+  (hello.set(0, 0x1e), InvalidHeader),
+  (hello.set(2, 7), InvalidHeader),
+  (hello.set(3, 0x20), InvalidHeader),
   (hello.set(17, 0), ChecksumMismatch),
   (hello.set(21, 6), SizeMismatch),
   (hello.append(1), TrailingData),
   (hello.append(0x1f), Truncated),
-].all(|(input, reason)| members(input, 5) == Error(reason))
-expect members(hello, 4) == Error(TooBig)
+].all(|(input, reason)| decompress_members(input, 5) == Error(reason))
+expect decompress_members(hello, 4) == Error(TooBig)
 
 # The limit is for all the members, and zeros may follow them.
 expect (
   two = hello.concat(hello).concat([0, 0, 0])
-  members(two, 10).map(.size()) == Ok(2) & members(two, 9) == Error(TooBig)
+  decompress_members(two, 10).map(.size()) == Ok(2)
+    & decompress_members(two, 9) == Error(TooBig)
 )
 
 expect (
@@ -246,7 +276,8 @@ expect (
     .with_modified(Timestamp.of_unix_seconds(1700000000))
     .with_extra(['A', 'B', 0, 0])
   full is Ok(header)
-    & members(compress([1, 2], header, Smallest), 2) == Ok([{header, data: [1, 2]}])
+    & decompress_members(compress([1, 2], header, Smallest), 2)
+      == Ok([{header, data: [1, 2]}])
 )
 
 # A header's own checksum.
@@ -254,6 +285,7 @@ expect (
   header = [0x1f, 0x8b, 8, 2, 0, 0, 0, 0, 0, 3]
   (a, b, _, _) = crc32(header).to_le_bytes()
   rest = List.repeat(0, 9).prepend(3)
-  members(header.concat([a, b]).concat(rest), 0).is_ok()
-    & members(header.concat([a, b ^ 1]).concat(rest), 0) == Error(ChecksumMismatch)
+  decompress_members(header.concat([a, b]).concat(rest), 0).is_ok()
+    & decompress_members(header.concat([a, b ^ 1]).concat(rest), 0)
+      == Error(ChecksumMismatch)
 )

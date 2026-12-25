@@ -40,25 +40,25 @@ expect (
 )
 expect unzip("plain text".to_utf8()) == Error(NotZip)
 
-# Every way that an archive can be rejected.
+# Why an archive was rejected.
 UnzipError = [
   # The input does not end as an archive does. It may be cut short.
   NotZip,
   # The archive is one part of several.
   Split,
   # The list of entries is not where the archive says, or has another size.
-  BadDirectory,
+  InvalidDirectory,
   # The entry is encrypted.
   Encrypted(Str),
   # An entry's data is not where the archive says, or has another path there.
-  BadEntry(Str),
+  InvalidEntry(Str),
   # The path is empty, absolute, or has a `..`, or a zero byte.
   InvalidPath(Str),
   # Two entries share bytes. This is the later one.
   Overlap(Str),
 ]
 
-# Every way that reading an entry's data can fail.
+# Why an entry's data could not be read.
 DataError = [
   # The data is compressed with the method of this number in the format.
   UnsupportedMethod(Nat),
@@ -205,6 +205,27 @@ Entry : {
 
   # Returns whether two entries are the same, compressed data included.
   equals : (Entry, Entry) -> Bool
+
+  # Returns the fields as Faun source writes them, with the time in seconds after
+  # the Unix epoch.
+  inspect : Entry -> Str
+  inspect(Entry(entry)) -> (
+    fields = {
+      path: entry.path,
+      kind: entry.kind,
+      permissions: entry.permissions,
+      modified: entry.modified.map(seconds_of),
+      method: entry.method,
+      method_flags: entry.method_flags,
+      checksum: entry.checksum,
+      size: entry.size,
+      compressed: entry.compressed,
+    }
+    "Entry(${fields})"
+  )
+  expect Entry.directory("notes").map(|entry|
+    entry.inspect().ends_with("path: \"notes\", permissions: Error(Missing), size: 0})")
+  ) == Ok(True)
 )
 
 # The entry's data, after what a program reads that has no directory.
@@ -433,7 +454,7 @@ find_end(input) -> (
 # before the archive.
 end_at : (Nat, {count: Nat, size: Nat, stated: Nat}) -> Result(End, UnzipError)
 end_at(at, {count, size, stated})
-  if size + stated > at then Error(BadDirectory)
+  if size + stated > at then Error(InvalidDirectory)
   else Ok({count, size, start: at - size, offset: at - size - stated})
 
 # The last place that the end of an archive may start, with its comment in the
@@ -452,7 +473,7 @@ Span = {start: Nat, end: Nat, path: Str}
 read_entries : (List(U8), Nat, List(U8), Nat, List(Entry), List(Span)) ->
   Result(List(Entry), UnzipError)
 read_entries(_, _, directory, 0, entries, spans) -> (
-  if !directory.is_empty() return Error(BadDirectory)
+  if !directory.is_empty() return Error(InvalidDirectory)
   _ = spans.sort_on(.start).try_fold(0, |end, span|
     if span.start < end then Error(Overlap(span.path)) else Ok(span.end)
   )?
@@ -467,11 +488,11 @@ read_entries(files, offset, directory, left, entries, spans) -> (
 
 read_entry : (List(U8), Nat, List(U8)) -> Result((Entry, Span, List(U8)), UnzipError)
 read_entry(files, offset, directory) -> (
-  if directory.keep(4) != [0x50, 0x4b, 1, 2] return Error(BadDirectory)
+  if directory.keep(4) != [0x50, 0x4b, 1, 2] return Error(InvalidDirectory)
   name_size = number(directory, 28, 2)
   extra_size = number(directory, 30, 2)
   total = 46 + name_size + extra_size + number(directory, 32, 2)
-  if total > directory.size() return Error(BadDirectory)
+  if total > directory.size() return Error(InvalidDirectory)
   name = directory.slice(46, name_size)
   path = decode(name)
   if !is_valid_path(path) return Error(InvalidPath(path))
@@ -483,7 +504,7 @@ read_entry(files, offset, directory) -> (
     [number(directory, 24, 4), number(directory, 20, 4), number(directory, 42, 4)],
     find_extra(extra, 1).ok_or([]),
   )
-  numbers is [size, compressed_size, stated] else return Error(BadEntry(path))
+  numbers is [size, compressed_size, stated] else return Error(InvalidEntry(path))
   start = stated + offset
   local = files.slice(start, 30)
   data_start = start + 30 + name_size + number(local, 28, 2)
@@ -492,7 +513,7 @@ read_entry(files, offset, directory) -> (
     & number(local, 26, 2) == name_size
     & files.slice(start + 30, name_size) == name
     & end <= files.size()
-  if !is_there return Error(BadEntry(path))
+  if !is_there return Error(InvalidEntry(path))
   attributes = number(directory, 38, 4) >> 16
   # Only Unix and macOS write permissions.
   has_permissions = [3, 19].contains(number(directory, 5, 1)) & attributes != 0

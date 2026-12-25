@@ -11,21 +11,21 @@ import symbols {
 
 export {inflate, DecompressError}
 
-# Every way that compressed data can be rejected.
+# Why compressed data was rejected.
 DecompressError = [
   # The input ends before the data does.
   Truncated,
   # The input does not start as its format does, or sets a flag that the format
   # reserves.
-  BadHeader,
+  InvalidHeader,
   # A zlib stream was compressed with a dictionary, which is not supported.
   NeedsDictionary,
   # A block has the reserved type, or gives a size that its check denies.
-  BadBlock,
+  InvalidBlock,
   # A Huffman code is not described properly, or the data has none of its codes.
-  BadCode,
+  InvalidCode,
   # A match starts before the first byte.
-  BadDistance,
+  InvalidDistance,
   # The checksum is not the data's.
   ChecksumMismatch,
   # The size after the data is not the data's.
@@ -58,7 +58,7 @@ blocks(stream, at, out) -> (
       (codes, start) = read_codes(stream, at + 3)?
       symbols(stream, codes, start, out)?
     )
-    _ then Error(BadBlock)?
+    _ then Error(InvalidBlock)?
   )
   if out.size() > stream.limit return Error(TooBig)
   if header % 2 == 1 then Ok((out, at)) else blocks(stream, at, out)
@@ -75,7 +75,7 @@ stored(stream, at, out) -> (
   start = (at + 7) / 8
   sizes = take(stream, start * 8, 32)?
   size = sizes % 65536
-  if size + sizes / 65536 != 65535 return Error(BadBlock)
+  if size + sizes / 65536 != 65535 return Error(InvalidBlock)
   from = start + 4
   if from + size > stream.input.size() return Error(Truncated)
   Ok((out.concat(stream.input.slice(from, size)), (from + size) * 8))
@@ -83,13 +83,13 @@ stored(stream, at, out) -> (
 
 Codes = {literals: Code, distances: Code}
 
-codes_of : (List(Nat), List(Nat)) -> Result(Codes, [BadCode])
+codes_of : (List(Nat), List(Nat)) -> Result(Codes, [InvalidCode])
 codes_of(literals, distances) -> Ok({
   literals: Code.of_few_lengths(literals)?,
   distances: Code.of_few_lengths(distances)?,
 })
 
-fixed : Result(Codes, [BadCode])
+fixed : Result(Codes, [InvalidCode])
 fixed = codes_of(fixed_literals, fixed_distances)
 
 # The codes at the front of a block, and where its symbols start.
@@ -112,7 +112,7 @@ read_codes(stream, at) -> (
   )?
   (literals, distances) = lengths.split_at(literal_count)
   # A block that cannot say where it ends.
-  if literals.get(256) == Ok(0) return Error(BadCode)
+  if literals.get(256) == Ok(0) return Error(InvalidCode)
   Ok((codes_of(literals, distances)?, at))
 )
 
@@ -120,7 +120,7 @@ read_lengths : (Stream, Code, Nat, Nat, List(Nat)) ->
   Result((List(Nat), Nat), DecompressError)
 read_lengths(stream, code, at, count, lengths) -> (
   if lengths.size() == count return Ok((lengths, at))
-  if lengths.size() > count return Error(BadCode)
+  if lengths.size() > count return Error(InvalidCode)
   word = peek(stream.input, at)
   {symbol, length} = code.read(word)
   symbol = symbol.to_nat()
@@ -128,7 +128,7 @@ read_lengths(stream, code, at, count, lengths) -> (
   if at > stream.end return Error(Truncated)
   if symbol < 16 return read_lengths(stream, code, at, count, lengths.append(symbol))
   (value, extra, least) = symbol is (
-    16 then (lengths.last().set_error(BadCode)?, 2, 3)
+    16 then (lengths.last().set_error(InvalidCode)?, 2, 3)
     17 then (0, 3, 3)
     _ then (0, 7, 11)
   )
@@ -150,15 +150,15 @@ symbols(stream, codes, at, out) -> (
   if symbol < 256 return
     symbols(stream, codes, after_symbol, out.append(U8.wrap(symbol)))
   if symbol == 256 return Ok((out, after_symbol))
-  lengths = length_ranges.get(symbol - 257).set_error(BadCode)?
+  lengths = length_ranges.get(symbol - 257).set_error(InvalidCode)?
   (length, used) = read_range(word, used.to_nat(), lengths)
   distance_entry = codes.distances.read(word >> used)
   used = used + distance_entry.length.to_nat()
   distances = distance_ranges.get(distance_entry.symbol.to_nat())
   (distance, used) = read_range(word, used, distances.ok_or({base: 0, extra: 0}))
   if at + used > stream.end return Error(Truncated)
-  if distances.is_error() return Error(BadCode)
-  if distance > out.size() return Error(BadDistance)
+  if distances.is_error() return Error(InvalidCode)
+  if distance > out.size() return Error(InvalidDistance)
   if out.size() + length > stream.limit return Error(TooBig)
   symbols(stream, codes, at + used, copy(out, distance, length))
 )

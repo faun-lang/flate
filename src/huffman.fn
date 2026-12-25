@@ -21,19 +21,19 @@ Code : {quick: Nat, entries: List(Entry), counts: List(Nat), symbols: List(Nat)}
   #
   # Fails if there are more codes than bits can tell apart, or if some bits
   # start no code.
-  of_lengths : List(Nat) -> Result(Code, [BadCode])
+  of_lengths : List(Nat) -> Result(Code, [InvalidCode])
   of_lengths(lengths) -> (
     counts = counts_of(lengths)
-    if unused(counts) != Ok(0) return Error(BadCode)
+    if unused(counts) != Ok(0) return Error(InvalidCode)
     Ok(build(lengths, counts))
   )
 
   # Returns the code, which may also be a lone code of one bit or have none.
-  of_few_lengths : List(Nat) -> Result(Code, [BadCode])
+  of_few_lengths : List(Nat) -> Result(Code, [InvalidCode])
   of_few_lengths(lengths) -> (
     counts = counts_of(lengths)
     left = unused(counts)?
-    if left > 0 & lengths.any(|length| length > 1) return Error(BadCode)
+    if left > 0 & lengths.any(|length| length > 1) return Error(InvalidCode)
     Ok(build(lengths, counts))
   )
 
@@ -64,12 +64,12 @@ counts_of(lengths) -> lengths.fold(List.repeat(0, longest + 1), |counts, length|
 )
 
 # How many more codes of the longest length there could be.
-unused : List(Nat) -> Result(Nat, [BadCode])
+unused : List(Nat) -> Result(Nat, [InvalidCode])
 unused(counts) -> counts.drop(1).try_fold(1, |left, count|
-  (left * 2).checked_sub(count).set_error(BadCode)
+  (left * 2).checked_sub(count).set_error(InvalidCode)
 )
 expect unused(counts_of([1, 2, 2])) == Ok(0)
-expect unused(counts_of([1, 1, 1])) == Error(BadCode)
+expect unused(counts_of([1, 1, 1])) == Error(InvalidCode)
 expect unused(counts_of([1])) == Ok(1 << 14)
 
 # The first code of each length.
