@@ -141,9 +141,10 @@ Chains : {
 
 # Whether a match takes fewer bits than its literals. The extra bits after a
 # distance's code are two fewer than its width, and the two codes take about ten.
+# They take less in data as regular as literals of under two bits make it.
 pays : (Found, Nat) -> Bool
 pays({length, distance}, literal_cost) ->
-  distance > 0 & length * literal_cost > 100 * (8 + bit_width(distance))
+  distance > 0 & length * literal_cost.max(200) > 100 * (8 + bit_width(distance))
 
 # The top `log` bits of a product that depend on three bytes.
 hash : (List(U8), Nat, Nat) -> Nat
@@ -200,3 +201,4 @@ expect (
 # Three literals of eight bits are shorter than a match far back.
 expect pays({length: 3, distance: 4000}, 800) & !pays({length: 3, distance: 40000}, 800)
 expect !pays({length: 4, distance: 100}, 300)
+expect pays({length: 9, distance: 100}, 110)
