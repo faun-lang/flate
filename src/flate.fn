@@ -29,17 +29,17 @@ export {
   zip,
 }
 
-# What surrounds the compressed data. `Deflate` is the data alone (RFC 1951),
-# `Zlib` adds a checksum (RFC 1950), and `Gzip` is a file as `gzip` writes it
-# (RFC 1952).
+# The format around the compressed data. `Deflate` is the data alone (RFC 1951),
+# `Zlib` adds a checksum (RFC 1950), and `Gzip` is the format of the files that
+# `gzip` writes (RFC 1952).
 #
 # The `deflate` encoding of HTTP is `Zlib`.
 Format = [Deflate, Zlib, Gzip]
 
-# Compresses the bytes, which `decompress` returns.
+# Compresses the bytes. Use `decompress` to get them back.
 #
-# `Stored` only wraps them. The other levels find more to compress the longer
-# they take: `Default` is the usual choice.
+# `Stored` puts the bytes in the format without compressing them. Slower levels
+# usually make the result smaller. `Default` is the usual choice.
 compress : (List(U8), Format, Level) -> List(U8)
 compress(data, format, level) -> format is (
   Deflate then deflate(data, level)
@@ -55,7 +55,7 @@ expect compress("hi".to_utf8(), Deflate, Stored) == [1, 2, 0, 0xfd, 0xff, 'h', '
 # may have several members, whose data is joined, and zeros after them. Never
 # fails with `TooBig`.
 #
-# A thousand times as many bytes may come out as went in. Use
+# The data can be a thousand times the size of the input. Use
 # `decompress_with_limit` for input that is not trusted.
 decompress : (List(U8), Format) -> Result(List(U8), DecompressError)
 decompress(input, format) -> decompress_with_limit(input, format, unlimited)
@@ -80,8 +80,8 @@ expect decompress_with_limit([0x4b, 0x84, 0x03, 0x00], Deflate, 9) == Error(TooB
 # Returns the data that was compressed at the front of the input, and the bytes
 # after it. Fails with `TooBig` if the data is more than `limit` bytes.
 #
-# This reads a stream inside another format. It reads only the first member of a
-# gzip file.
+# Use this to read a stream inside another format. It reads only the first
+# member of a gzip file.
 decompress_prefix : (List(U8), Format, Nat) ->
   Result((List(U8), List(U8)), DecompressError)
 decompress_prefix(input, format, limit) -> format is (
@@ -95,7 +95,7 @@ decompress_prefix(input, format, limit) -> format is (
 expect decompress_prefix([0x4b, 0x84, 0x03, 0x00, 7, 8], Deflate, 100)
   == Ok(("aaaaaaaaaa".to_utf8(), [7, 8]))
 
-# More than any memory.
+# More bytes than fit in any memory.
 unlimited : Nat
 unlimited = 1 << 60
 
@@ -115,7 +115,7 @@ expect [Deflate, Zlib, Gzip].all(|format|
   )
 )
 
-# Whatever is cut off, the input is too short.
+# A stream that is cut off at any point is `Truncated`.
 expect [Deflate, Zlib, Gzip].all(|format| (
   whole = compress("hello, hello, hello".to_utf8(), format, Default)
   List.range(whole.size()).all(|size|
@@ -127,7 +127,7 @@ expect decompress([0x07], Deflate) == Error(InvalidBlock)
 expect decompress([1, 2, 0, 0xfd, 0xfe, 'h', 'i'], Deflate) == Error(InvalidBlock)
 expect decompress([0x4b, 0x04, 0x13, 0x00], Deflate) == Error(InvalidDistance)
 
-# What zlib writes for "hello".
+# The output of zlib for "hello".
 expect (
   hello = [0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15]
   decompress(hello, Zlib) == Ok("hello".to_utf8())

@@ -1,5 +1,5 @@
 # The symbols that a match's length and distance are written as (RFC 1951,
-# section 3.2.5), and the codes both sides know.
+# section 3.2.5), and the codes that the format fixes.
 
 import bits {bit_width}
 
@@ -14,7 +14,8 @@ export {
   fixed_distances,
 }
 
-# What a symbol stands for: `base` plus the number in the `extra` bits after it.
+# The values that a symbol can have: `base` plus the number in the `extra` bits
+# after it.
 Range = {base: Nat, extra: Nat}
 
 # The lengths of symbols 257 to 285. The last could be written as the longest

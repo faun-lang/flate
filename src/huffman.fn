@@ -1,26 +1,27 @@
-# Canonical Huffman codes, which their lengths describe.
+# Canonical Huffman codes, which are defined by their lengths.
 
 import bits {bits, reversed}
 
 export {Code, Encoding}
 
-# Entries for more bits take fewer codes the slow way, but every block builds
-# its own.
+# With more bits, fewer codes would need `read_long`, but the entries would take
+# longer to build for every block.
 quick_bits : Nat
 quick_bits = 10
 
 longest : Nat
 longest = 15
 
-# A code to read with. `entries` gives what the next `quick` bits start with. A
-# code longer than that has length 0 there, and is found from how many codes
-# there are of each length, and their symbols in order.
+# A code to read with. `entries` has the symbol for each value of the next
+# `quick` bits. For a code longer than that, the entry has length 0, and
+# `read_long` finds the symbol from the number of codes of each length and the
+# symbols in order.
 Code : {quick: Nat, entries: List(Entry), counts: List(Nat), symbols: List(Nat)}.(
   # Returns the code of the symbols whose lengths are given, where 0 leaves a
   # symbol out.
   #
-  # Fails if there are more codes than bits can tell apart, or if some bits
-  # start no code.
+  # Fails if there are more codes of these lengths than can exist, or if some
+  # bits start no code.
   of_lengths : List(Nat) -> Result(Code, [InvalidCode])
   of_lengths(lengths) -> (
     counts = counts_of(lengths)
@@ -28,7 +29,8 @@ Code : {quick: Nat, entries: List(Entry), counts: List(Nat), symbols: List(Nat)}
     Ok(build(lengths, counts))
   )
 
-  # Returns the code, which may also be a lone code of one bit or have none.
+  # Returns the code as `of_lengths` does. Also accepts a single code of one
+  # bit, or no codes.
   of_few_lengths : List(Nat) -> Result(Code, [InvalidCode])
   of_few_lengths(lengths) -> (
     counts = counts_of(lengths)
@@ -39,7 +41,7 @@ Code : {quick: Nat, entries: List(Entry), counts: List(Nat), symbols: List(Nat)}
 
   # Returns the symbol that the bits start with and the length of its code.
   #
-  # Bits that start no code give `no_symbol`.
+  # Returns `gap` for bits that start no code.
   read : (Code, U64) -> Entry
   read(Code({quick, entries, counts, symbols}), word) -> (
     entry = entries.get(bits(word, quick)).ok_or(gap)
@@ -50,8 +52,9 @@ Code : {quick: Nat, entries: List(Entry), counts: List(Nat), symbols: List(Nat)}
 
 Entry = {symbol: U16, length: U8}
 
-# More than any code has, and as long as the shortest code, which is how many
-# bits it takes to see that there is none.
+# The entry for bits that start no code. Its symbol is larger than any real one.
+# Its length is that of the shortest code, since that many bits are enough to
+# show that there is no code.
 gap : Entry
 gap = {symbol: 0xffff, length: 1}
 
@@ -63,7 +66,7 @@ counts_of(lengths) -> lengths.fold(List.repeat(0, longest + 1), |counts, length|
   counts.update(length, |count| count + 1)
 )
 
-# How many more codes of the longest length there could be.
+# The number of codes of the longest length that could still be added.
 unused : List(Nat) -> Result(Nat, [InvalidCode])
 unused(counts) -> counts.drop(1).try_fold(1, |left, count|
   (left * 2).checked_sub(count).set_error(InvalidCode)
@@ -79,7 +82,8 @@ first_codes(counts) -> [
 ]
 expect first_codes(counts_of([2, 1, 3, 3])).keep(4) == [0, 0, 0b10, 0b110]
 
-# Each symbol that has a code, with its length and its bits as they are read.
+# Each symbol that has a code, with its length and its bits in the order that
+# they are read.
 codes_of : (List(Nat), List(Nat)) -> List({symbol: Nat, length: Nat, code: U32})
 codes_of(lengths, counts) -> (
   (_, codes) = lengths
@@ -114,7 +118,8 @@ build(lengths, counts) -> (
   Code({quick, entries, counts, symbols})
 )
 
-# Every entry from `at` on, `step` apart.
+# Sets the entry at `at` and every one after it that is a multiple of `step`
+# away.
 fill : (List(Entry), Nat, Nat, Entry) -> List(Entry)
 fill(entries, at, step, entry)
   if at < entries.size() then fill(entries.set(at, entry), at + step, step, entry)
@@ -151,10 +156,10 @@ Encoding : List({length: U8, code: U32}).(
   get : (Encoding, Nat) -> {length: U8, code: U32}
   get(Encoding(codes), symbol) -> codes.get(symbol).ok_or({length: 0, code: 0})
 
-  # Returns the lengths of the shortest code for symbols that occur as often as
-  # the counts say, with none longer than `limit` bits.
+  # Returns the lengths of the shortest code for symbols with the given counts,
+  # with none longer than `limit` bits.
   #
-  # At least two symbols have a code, as some decoders need.
+  # At least two symbols get a code, because some decoders need two.
   lengths : (List(Nat), Nat) -> List(Nat)
   lengths(counts, limit) -> merged_lengths(
     [0, 1].fold(counts, |padded, symbol|
@@ -167,8 +172,8 @@ Encoding : List({length: U8, code: U32}).(
   expect Encoding.lengths([0, 0, 5, 0], 15) == [1, 0, 1, 0]
 )
 
-# Merges packages: a length of one more bit is a coin worth half as much, and
-# each symbol buys the cheapest.
+# The package-merge algorithm. Each bit of a symbol's length is a coin that
+# costs the symbol's count, and the cheapest coins are taken.
 merged_lengths : (List(Nat), Nat) -> List(Nat)
 merged_lengths(counts, limit) -> (
   symbols = counts
@@ -192,7 +197,7 @@ merged_lengths(counts, limit) -> (
   lengths
 )
 
-# One symbol's next bit, or two coins of the row before.
+# One bit of a symbol's length, or a pair of coins from the row before.
 Coin = {cost: Nat, is_symbol: Bool}
 
 packages : (List(Coin), List(Coin)) -> List(Coin)
@@ -207,13 +212,13 @@ merge(left is [a, *after_a], right is [b, *after_b], out)
   if a.cost <= b.cost then merge(after_a, right, out.append(a))
   else merge(left, after_b, out.append(b))
 
-# Fibonacci counts would give the longest codes.
+# Without a limit, Fibonacci counts give the longest codes.
 expect (
   lengths = Encoding.lengths([1, 1, 2, 3, 5, 8, 13, 21, 34, 55], 4)
   lengths.all(|length| length <= 4) & unused(counts_of(lengths)) == Ok(0)
 )
 
-# What an encoding writes, a code reads, for codes on both sides of
+# A `Code` reads what an `Encoding` writes, for codes shorter and longer than
 # `quick_bits`.
 expect (
   counts = List.range(20).map(|symbol| 1 << symbol)

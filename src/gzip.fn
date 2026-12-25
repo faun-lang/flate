@@ -33,7 +33,7 @@ expect (
 # One of the compressed files that are joined in a gzip file.
 Member = {header: Header, data: List(U8)}
 
-# What a member says about its file. Every field may be missing.
+# The details of a member's file. Any of them may be missing.
 Header : {
   name: Result(List(U8), [Missing]),
   modified: Result(Timestamp, [Missing]),
@@ -50,7 +50,7 @@ Header : {
   })
   expect Header.empty.name() == Error(Missing)
 
-  # Returns the name of the file, in bytes of no certain encoding.
+  # Returns the name of the file, as bytes whose encoding is not known.
   name : Header -> Result(List(U8), [Missing])
   name(Header({name, *})) -> name
   expect Header.empty.with_name("a.txt".to_utf8()).name() == Ok("a.txt".to_utf8())
@@ -60,16 +60,16 @@ Header : {
   with_name(Header(header), name) -> Header({name: Ok(before_zero(name)), *header})
   expect Header.empty.with_name(['a', 0, 'b']).name() == Ok(['a'])
 
-  # Returns when the file was last changed, to the second.
+  # Returns the time that the file was last changed, to the second.
   modified : Header -> Result(Timestamp, [Missing])
   modified(Header({modified, *})) -> modified
   expect Header.empty.with_modified(Timestamp.of_unix_seconds(9)).modified()
     == Ok(Timestamp.of_unix_seconds(9))
 
-  # Sets when the file was last changed, rounded down to the second.
+  # Sets the time that the file was last changed, rounded down to the second.
   #
-  # The format has times from 1970 to 2106, without the first second. Any other
-  # leaves the field missing.
+  # The format can store times from 1970 to 2106, except for the first second of
+  # 1970. For any other time, the field is missing.
   with_modified : (Header, Timestamp) -> Header
   with_modified(Header(header), time) -> (
     seconds = seconds_of(time)
@@ -85,7 +85,7 @@ Header : {
   expect Header.empty.with_modified(Timestamp.of_unix_seconds(-1)).modified()
     == Error(Missing)
 
-  # Returns the comment, in bytes of no certain encoding.
+  # Returns the comment, as bytes whose encoding is not known.
   comment : Header -> Result(List(U8), [Missing])
   comment(Header({comment, *})) -> comment
 
@@ -112,8 +112,8 @@ Header : {
   # Returns whether two headers have the same fields.
   equals : (Header, Header) -> Bool
 
-  # Returns the fields as Faun source writes them, with the time in seconds after
-  # the Unix epoch.
+  # Returns the fields as they are written in Faun source, with the time in
+  # seconds after the Unix epoch.
   inspect : Header -> Str
   inspect(Header({name, modified, comment, extra})) -> (
     fields = {name, modified: modified.map(seconds_of), comment, extra}
@@ -129,7 +129,7 @@ write_header : (Header, Level) -> List(U8)
 write_header(Header({name, modified, comment, extra}), level) -> (
   flags = flag(extra, 4) | flag(name, 8) | flag(comment, 16)
   seconds = modified.map(seconds_of).ok_or(0)
-  # Says that the level was the slowest or the fastest.
+  # A flag for the slowest or the fastest level.
   speed = level is (
     Smallest then 2
     Fastest then 4
@@ -174,7 +174,7 @@ read_more(input, limit, found) -> (
   read_more(rest, limit - member.data.size(), found)
 )
 
-# Whether the bytes, which may be cut short, are those a member starts with.
+# Returns whether the bytes, which may be cut short, start as a member does.
 starts_member : List(U8) -> Bool
 starts_member(input) -> input is (
   [] then True
@@ -185,7 +185,8 @@ starts_member(input) -> input is (
 # Returns the member at the front of the input, and the bytes after it. Fails
 # with `TooBig` if the member has more than `limit` bytes of data.
 #
-# This reads a member at a time from a large file, or one inside another format.
+# Use this to read a large file one member at a time, or to read a member inside
+# another format.
 decompress_member : (List(U8), Nat) -> Result((Member, List(U8)), DecompressError)
 decompress_member(input, limit) -> (
   (header, compressed) = read_header(input)?
@@ -242,7 +243,7 @@ read_text(input) -> (
   else Ok((text, input.drop(text.size() + 1)))
 )
 
-# What `gzip -n` writes for "hello".
+# The output of `gzip -n` for "hello".
 hello : List(U8)
 hello = [
   0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x86,

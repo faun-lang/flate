@@ -2,8 +2,8 @@
 
 export {peek, bits, bit_width, reversed, Writer}
 
-# The next bits from bit `at` on, the first of them the least significant. At
-# least 57 are right, and those past the end are zero.
+# The bits from bit `at` on, with the first as the least significant. At least
+# 57 of them are valid, and bits past the end of the input are zero.
 peek : (List(U8), Nat) -> U64
 peek(bytes, at) -> load(bytes, at / 8) >> (at % 8)
 
@@ -32,7 +32,7 @@ expect bits(peek([0b10110100, 0b1], 7), 2) == 0b11
 expect bits(peek([0xff], 4), 8) == 0b1111
 expect bits(peek([1, 2, 3, 4, 5, 6, 7, 8, 9], 8), 32) == 0x05040302
 
-# How many bits it takes to write `n`: 0 for 0, 3 for 4.
+# The number of bits needed to write `n`: 0 for 0, 3 for 4.
 bit_width : Nat -> Nat
 bit_width(n) -> 64 - U64.wrap(n).leading_zeros()
 expect [0, 1, 3, 4, 255, 256].map(bit_width) == [0, 1, 2, 3, 8, 9]
@@ -44,14 +44,14 @@ reversed(value, count) -> List.range(count).fold(0, |done, at|
 )
 expect reversed(0b0011, 4) == 0b1100
 
-# Bits written one after another. The last few wait in a word until there are
-# enough of them for four bytes.
+# Bits written one after another. The last few are held in a word until there
+# are enough of them for four bytes.
 Writer : {out: List(U8), word: U64, held: Nat}.(
   empty : Writer
   empty = Writer({out: [], word: 0, held: 0})
 
-  # Writes the low `count` bits of `value`, which has no others set. A write is
-  # of up to 32.
+  # Writes the low `count` bits of `value`, up to 32. Its other bits must be
+  # zero.
   write : (Writer, U32, Nat) -> Writer
   write(Writer({out, word, held}), value, count) -> (
     word = word | (U64.of_u32(value) << held)

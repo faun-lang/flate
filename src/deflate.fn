@@ -16,7 +16,7 @@ import symbols {
 
 export {deflate, Level}
 
-# How long to look for ways to make the data smaller.
+# The amount of time to spend on making the data smaller.
 #
 # - `Stored` does not compress.
 # - `Fastest` is for data that is sent or read once.
@@ -58,9 +58,10 @@ blocks(writer, data, start, literal_cost, chains) -> (
   blocks(writer, data, block.end, next_cost, chains)
 )
 
-# What a literal takes, in hundredths of a bit, if the block that the data starts
-# with has no matches. Describing their code takes some 400 bits. This is too
-# little for text, so later blocks also go by the literals of the one before.
+# An estimate of a literal's size, in hundredths of a bit, for a block at the
+# start of the data that has no matches. Describing the code takes about 400
+# bits. The estimate is too low for text, so `blocks` averages it with the size
+# of the literals in the block before.
 cost_of_bytes : List(U8) -> Nat
 cost_of_bytes(data) -> (
   sample = data.keep(16384)
@@ -77,7 +78,7 @@ mean_length(counts, lengths) -> (
 )
 expect mean_length([1, 3], [2, 1]) == 125
 
-# Blocks of up to 65535 bytes as they are.
+# Writes the data without compressing it, in blocks of up to 65535 bytes.
 stored : (Writer, List(U8), Bool) -> Writer
 stored(writer, data, is_last) -> (
   (now, later) = data.split_at(65535)
@@ -91,11 +92,11 @@ stored(writer, data, is_last) -> (
   if is_end then writer else stored(writer, later, is_last)
 )
 
-# A number for each symbol: how often it occurs, or how long its code is.
+# A number for each symbol, either its count or the length of its code.
 Symbols = {literals: List(Nat), distances: List(Nat)}
 
-# Writes a block whichever way is shortest. The symbols are how often each occurs,
-# and how long the codes made for them are.
+# Writes a block in the shortest of the three ways. The two `Symbols` are the
+# counts, and the lengths of the codes made for those counts.
 write_block : (Writer, List(U8), List(Match), Symbols, Symbols, Bool) -> Writer
 write_block(writer, data, matches, counts, lengths, is_last) -> (
   description = describe(lengths)
@@ -142,7 +143,7 @@ add_one(counts, symbol) -> counts.update(symbol, |count| count + 1)
 end_of_block : Nat
 end_of_block = 256
 
-# How many bits the symbols take, with the extra bits after them.
+# The number of bits that the symbols take, including the extra bits after them.
 size_of : (Symbols, Symbols) -> Nat
 size_of(counts, lengths) -> weighted(counts.literals, lengths.literals)
   + weighted(counts.distances, lengths.distances)
@@ -185,7 +186,8 @@ write_literals(writer, bytes, literals) -> bytes.fold(writer, |written, byte| (
   written.write(code, length.to_nat())
 ))
 
-# Writes the code of a length or a distance, and where in its range it is.
+# Writes the code of a length or a distance, and then its position in the code's
+# range.
 write_in_range : (Writer, {length: U8, code: U32}, Range, Nat) -> Writer
 write_in_range(writer, {length, code}, {base, extra}, value) ->
   write_with(writer, {length, code}, value - base, extra)
@@ -200,7 +202,7 @@ write_with(writer, {length, code}, value, extra) -> (
 no_range : Range
 no_range = {base: 0, extra: 0}
 
-# The lengths of a block's codes, themselves written in a code.
+# The lengths of a block's codes, which are written in a code of their own.
 Description = {
   literal_count: Nat,
   distance_count: Nat,
@@ -234,7 +236,7 @@ in_order : List(Nat) -> List(Nat)
 in_order(lengths) ->
   without_unused(length_order.map(|symbol| lengths.get(symbol).ok_or(0)), 4)
 
-# Leaves out the zeros after the first `least` lengths and the last one in use.
+# Drops the zeros at the end, but keeps at least the first `least` lengths.
 without_unused : (List(Nat), Nat) -> List(Nat)
 without_unused(lengths, least) -> (
   unused = lengths.reverse().keep_while(|length| length == 0).size()
