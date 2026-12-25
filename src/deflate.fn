@@ -1,0 +1,262 @@
+# Compresses to DEFLATE (RFC 1951).
+
+import bits {Writer}
+import huffman {Encoding}
+import matches {Match, Effort, Chains}
+import symbols {
+  Range,
+  length_ranges,
+  distance_ranges,
+  length_symbol,
+  distance_symbol,
+  length_order,
+  fixed_literals,
+  fixed_distances,
+}
+
+export {deflate, Level}
+
+Level = [Stored, Fastest, Default, Smallest]
+
+deflate : (List(U8), Level) -> List(U8)
+deflate(data, level) -> level is (
+  Stored then stored(Writer.empty, data, True).to_bytes()
+  Fastest then
+    compress(data, {tries: 2, nice: 16, lazy: 0, good: 258, is_sparse: True})
+  Default then
+    compress(data, {tries: 128, nice: 128, lazy: 16, good: 8, is_sparse: False})
+  Smallest then
+    compress(data, {tries: 1024, nice: 258, lazy: 258, good: 32, is_sparse: False})
+)
+
+compress : (List(U8), Effort) -> List(U8)
+compress(data, effort) ->
+  blocks(Writer.empty, data, 0, Chains.start(data, effort)).to_bytes()
+
+blocks : (Writer, List(U8), Nat, Chains) -> Writer
+blocks(writer, data, start, chains) -> (
+  (block, chains) = chains.block(start)
+  is_last = block.end == data.size()
+  content = data.slice(start, block.end - start)
+  writer = write_block(writer, content, block.matches, is_last)
+  if is_last then writer else blocks(writer, data, block.end, chains)
+)
+
+# Blocks of up to 65535 bytes as they are.
+stored : (Writer, List(U8), Bool) -> Writer
+stored(writer, data, is_last) -> (
+  (now, later) = data.split_at(65535)
+  is_end = later.is_empty()
+  size = now.size()
+  writer = writer
+    .write(U32.wrap((is_last & is_end).to_nat()), 3)
+    .write_bytes([])
+    .write(U32.wrap(size + ((65535 - size) << 16)), 32)
+    .write_bytes(now)
+  if is_end then writer else stored(writer, later, is_last)
+)
+
+# A number for each symbol: how often it occurs, or how long its code is.
+Symbols = {literals: List(Nat), distances: List(Nat)}
+
+# Writes a block whichever way is shortest.
+write_block : (Writer, List(U8), List(Match), Bool) -> Writer
+write_block(writer, data, matches, is_last) -> (
+  counts = count_symbols(data, matches)
+  lengths = {
+    literals: Encoding.lengths(counts.literals, 15),
+    distances: Encoding.lengths(counts.distances, 15),
+  }
+  description = describe(lengths)
+  own_size = description.size + size_of(counts, lengths)
+  fixed = {literals: fixed_literals, distances: fixed_distances}
+  fixed_size = size_of(counts, fixed)
+  stored_size = data.size() * 8 + (data.size() / 65535 + 1) * 40
+  if stored_size < own_size.min(fixed_size) return stored(writer, data, is_last)
+  if fixed_size <= own_size return
+    write_symbols(writer.write(if is_last then 3 else 2, 3), data, matches, fixed)
+  writer = write_description(writer.write(if is_last then 5 else 4, 3), description)
+  write_symbols(writer, data, matches, lengths)
+)
+
+count_symbols : (List(U8), List(Match)) -> Symbols
+count_symbols(data, matches) -> (
+  start = {
+    literals: List.repeat(0, 286).set(end_of_block, 1), distances: List.repeat(0, 30)
+  }
+  ({literals, distances}, rest) = matches.fold(
+    (start, data),
+    |({literals, distances}, rest), match| (
+      seen = count_literals(literals, rest.keep(match.literals))
+      (
+        {
+          literals: add_one(seen, 257 + length_symbol(match.length)),
+          distances: add_one(distances, distance_symbol(match.distance)),
+        },
+        rest.drop(match.literals + match.length),
+      )
+    ),
+  )
+  {literals: count_literals(literals, rest), distances}
+)
+
+count_literals : (List(Nat), List(U8)) -> List(Nat)
+count_literals(counts, bytes) -> bytes.fold(counts, |counted, byte|
+  add_one(counted, byte.to_nat())
+)
+
+add_one : (List(Nat), Nat) -> List(Nat)
+add_one(counts, symbol) -> counts.update(symbol, |count| count + 1)
+
+end_of_block : Nat
+end_of_block = 256
+
+# How many bits the symbols take, with the extra bits after them.
+size_of : (Symbols, Symbols) -> Nat
+size_of(counts, lengths) -> weighted(counts.literals, lengths.literals)
+  + weighted(counts.distances, lengths.distances)
+  + weighted(counts.literals.drop(257), length_ranges.map(.extra))
+  + weighted(counts.distances, distance_ranges.map(.extra))
+
+weighted : (List(Nat), List(Nat)) -> Nat
+weighted(counts, sizes) ->
+  counts.zip(sizes).fold(0, |total, (count, size)| total + count * size)
+
+write_symbols : (Writer, List(U8), List(Match), Symbols) -> Writer
+write_symbols(writer, data, matches, lengths) -> (
+  literals = Encoding.of_lengths(lengths.literals)
+  distances = Encoding.of_lengths(lengths.distances)
+  (writer, rest) = matches.fold((writer, data), |(written, rest), match| (
+    length_at = length_symbol(match.length)
+    distance_at = distance_symbol(match.distance)
+    (
+      write_in_range(
+        write_in_range(
+          write_literals(written, rest.keep(match.literals), literals),
+          literals.get(257 + length_at),
+          length_ranges.get(length_at).ok_or(no_range),
+          match.length,
+        ),
+        distances.get(distance_at),
+        distance_ranges.get(distance_at).ok_or(no_range),
+        match.distance,
+      ),
+      rest.drop(match.literals + match.length),
+    )
+  ))
+  {length, code} = literals.get(end_of_block)
+  write_literals(writer, rest, literals).write(code, length.to_nat())
+)
+
+write_literals : (Writer, List(U8), Encoding) -> Writer
+write_literals(writer, bytes, literals) -> bytes.fold(writer, |written, byte| (
+  {length, code} = literals.get(byte.to_nat())
+  written.write(code, length.to_nat())
+))
+
+# Writes the code of a length or a distance, and where in its range it is.
+write_in_range : (Writer, {length: U8, code: U32}, Range, Nat) -> Writer
+write_in_range(writer, {length, code}, {base, extra}, value) ->
+  write_with(writer, {length, code}, value - base, extra)
+
+# Writes a code and the `extra` bits after it.
+write_with : (Writer, {length: U8, code: U32}, Nat, Nat) -> Writer
+write_with(writer, {length, code}, value, extra) -> (
+  length = length.to_nat()
+  writer.write(code | (U32.wrap(value) << length), length + extra)
+)
+
+no_range : Range
+no_range = {base: 0, extra: 0}
+
+# The lengths of a block's codes, themselves written in a code.
+Description = {
+  literal_count: Nat,
+  distance_count: Nat,
+  runs: List(Run),
+  lengths: List(Nat),
+  size: Nat,
+}
+
+# A symbol of the code for lengths. The number in the `extra` bits after it is
+# `value`.
+Run = {symbol: Nat, extra: Nat, value: Nat}
+
+describe : Symbols -> Description
+describe({literals, distances}) -> (
+  literals = without_unused(literals, 257)
+  distances = without_unused(distances, 1)
+  runs = runs_of(literals.concat(distances), [])
+  counts = runs.fold(List.repeat(0, 19), |counts, run| add_one(counts, run.symbol))
+  code = Encoding.lengths(counts, 7)
+  ordered = in_order(code)
+  {
+    literal_count: literals.size(),
+    distance_count: distances.size(),
+    runs,
+    lengths: code,
+    size: 17 + 3 * ordered.size() + weighted(counts, code) + runs.map(.extra).sum(),
+  }
+)
+
+in_order : List(Nat) -> List(Nat)
+in_order(lengths) ->
+  without_unused(length_order.map(|symbol| lengths.get(symbol).ok_or(0)), 4)
+
+# Leaves out the zeros after the first `least` lengths and the last one in use.
+without_unused : (List(Nat), Nat) -> List(Nat)
+without_unused(lengths, least) -> (
+  unused = lengths.reverse().keep_while(|length| length == 0).size()
+  lengths.keep(least.max(lengths.size() - unused))
+)
+expect without_unused([0, 5, 0, 5, 0, 0], 1) == [0, 5, 0, 5]
+expect without_unused([0, 0, 0], 2) == [0, 0]
+
+write_description : (Writer, Description) -> Writer
+write_description(writer, {literal_count, distance_count, runs, lengths, *}) -> (
+  ordered = in_order(lengths)
+  writer = writer
+    .write(U32.wrap(literal_count - 257), 5)
+    .write(U32.wrap(distance_count - 1), 5)
+    .write(U32.wrap(ordered.size() - 4), 4)
+  writer = ordered.fold(writer, |written, length| written.write(U32.wrap(length), 3))
+  encoding = Encoding.of_lengths(lengths)
+  runs.fold(writer, |written, {symbol, extra, value}|
+    write_with(written, encoding.get(symbol), value, extra)
+  )
+)
+
+runs_of : (List(Nat), List(Run)) -> List(Run)
+runs_of([], runs) -> runs
+runs_of(lengths is [length, *], runs) -> (
+  count = lengths.keep_while(|next| next == length).size()
+  runs_of(lengths.drop(count), add_runs(runs, length, count))
+)
+
+add_runs : (List(Run), Nat, Nat) -> List(Run)
+add_runs(runs, 0, count) -> add_repeats(runs, 0, count)
+add_runs(runs, length, count) ->
+  add_repeats(runs.append({symbol: length, extra: 0, value: 0}), length, count - 1)
+
+add_repeats : (List(Run), Nat, Nat) -> List(Run)
+add_repeats(runs, length, count) -> (
+  if count < 3 return
+    runs.concat(List.repeat({symbol: length, extra: 0, value: 0}, count))
+  (symbol, extra, least) =
+    if length > 0 then (16, 2, 3)
+    if count < 11 then (17, 3, 3)
+    else (18, 7, 11)
+  repeats = count.min(least + (1 << extra) - 1)
+  add_repeats(
+    runs.append({symbol, extra, value: repeats - least}), length, count - repeats
+  )
+)
+expect runs_of([5, 5, 5, 5, 5, 5, 5, 5, 0, 0], []).map(|run| (run.symbol, run.value))
+  == [(5, 0), (16, 3), (5, 0), (0, 0), (0, 0)]
+expect runs_of(List.repeat(0, 142), []).map(|run| (run.symbol, run.value))
+  == [(18, 127), (17, 1)]
+
+# The shortest streams of each kind.
+expect deflate([], Default) == [3, 0]
+expect deflate("a".to_utf8(), Default) == [0x4b, 0x04, 0x00]
+expect deflate("hi".to_utf8(), Stored) == [1, 2, 0, 0xfd, 0xff, 'h', 'i']

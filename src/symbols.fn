@@ -1,0 +1,94 @@
+# The symbols that a match's length and distance are written as (RFC 1951,
+# section 3.2.5), and the codes both sides know.
+
+import bits {bit_width}
+
+export {
+  Range,
+  length_ranges,
+  distance_ranges,
+  length_symbol,
+  distance_symbol,
+  length_order,
+  fixed_literals,
+  fixed_distances,
+}
+
+# What a symbol stands for: `base` plus the number in the `extra` bits after it.
+Range = {base: Nat, extra: Nat}
+
+# The lengths of symbols 257 to 285. The last could be written as the longest
+# of the symbol before, and has a symbol of its own because it is common.
+length_ranges : List(Range)
+length_ranges = List.range(28)
+  .map(|symbol| spaced(symbol, 4, 3))
+  .append({base: 258, extra: 0})
+
+# The distances of symbols 0 to 29.
+distance_ranges : List(Range)
+distance_ranges = List.range(30).map(|symbol| spaced(symbol, 2, 1))
+
+# Each run of `step` symbols covers twice as much as the one before.
+spaced : (Nat, Nat, Nat) -> Range
+spaced(symbol, step, least)
+  if symbol < 2 * step then {base: symbol + least, extra: 0}
+  else (
+    extra = symbol / step - 1
+    {base: ((step + symbol % step) << extra) + least, extra}
+  )
+
+expect [0, 7, 8, 27, 28].map(|symbol| length_ranges.drop(symbol).keep(1)).flatten()
+  == [
+    {base: 3, extra: 0},
+    {base: 10, extra: 0},
+    {base: 11, extra: 1},
+    {base: 227, extra: 5},
+    {base: 258, extra: 0},
+  ]
+expect [3, 4, 5, 29].map(|symbol| distance_ranges.drop(symbol).keep(1)).flatten()
+  == [
+    {base: 4, extra: 0},
+    {base: 5, extra: 1},
+    {base: 7, extra: 1},
+    {base: 24577, extra: 13},
+  ]
+
+# The symbol of a length from 3 to 258, counted from 257.
+length_symbol : Nat -> Nat
+length_symbol(258) -> 28
+length_symbol(length) -> symbol_of(length - 3, 2)
+
+# The symbol of a distance from 1 to 32768.
+distance_symbol : Nat -> Nat
+distance_symbol(distance) -> symbol_of(distance - 1, 1)
+
+# The inverse of `spaced`, for a step of `1 << log`.
+symbol_of : (Nat, Nat) -> Nat
+symbol_of(value, log)
+  if value < 2 << log then value
+  else (
+    extra = bit_width(value) - log - 1
+    (extra << log) + (value >> extra)
+  )
+
+expect List.range(29).all(|symbol|
+  length_ranges.get(symbol).map(|range| length_symbol(range.base)) == Ok(symbol)
+)
+expect List.range(30).all(|symbol|
+  distance_ranges.get(symbol).map(|range| distance_symbol(range.base)) == Ok(symbol)
+)
+expect [10, 11, 12, 13, 257].map(length_symbol) == [7, 8, 8, 9, 27]
+expect distance_symbol(32768) == 29
+
+# The order in which a block gives the lengths of its code for code lengths.
+length_order : List(Nat)
+length_order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+# The lengths of the fixed codes.
+fixed_literals : List(Nat)
+fixed_literals = [(8, 144), (9, 112), (7, 24), (8, 8)].flat_map(|(length, count)|
+  List.repeat(length, count)
+)
+
+fixed_distances : List(Nat)
+fixed_distances = List.repeat(5, 32)

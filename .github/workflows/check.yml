@@ -1,0 +1,24 @@
+# Runs the library's expectations and its examples', and compares the examples
+# with zlib, gzip and zip programs, on every pull request and on main.
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/faun
+      - run: faun test src/flate.fn
+      - run: faun test examples/gzip.fn
+      - run: faun docs src/flate.fn -o site --deny-warnings
+      - run: |
+          mkdir build
+          for example in gzip zip unzip; do
+            faun build --deny-warnings -o build/$example examples/$example.fn
+          done
+          python3 tests/check.py build

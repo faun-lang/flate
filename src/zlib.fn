@@ -1,0 +1,35 @@
+# The zlib format (RFC 1950): a DEFLATE stream between a header of two bytes and
+# an Adler-32.
+
+import hashes {adler32}
+import deflate {deflate, Level}
+import inflate {inflate, DecompressError}
+
+export {write_zlib, read_zlib}
+
+write_zlib : (List(U8), Level) -> List(U8)
+write_zlib(data, level) -> (
+  # Which level it was, and what makes the header a multiple of 31.
+  flags = level is (
+    Stored then 0x01
+    Fastest then 0x01
+    Default then 0x9c
+    Smallest then 0xda
+  )
+  (a, b, c, d) = adler32(data).to_be_bytes()
+  [0x78, flags].concat(deflate(data, level)).concat([a, b, c, d])
+)
+
+# The data of the stream at the front, and the bytes after the stream.
+read_zlib : (List(U8), Nat) -> Result({data: List(U8), rest: List(U8)}, DecompressError)
+read_zlib(input, limit) -> (
+  input is [method, flags, *] else return Error(Truncated)
+  is_deflate = (method & 15) == 8 & method >> 4 <= 7
+  if !is_deflate | (method.to_nat() * 256 + flags.to_nat()) % 31 != 0 return
+    Error(BadHeader)
+  if (flags & 32) != 0 return Error(NeedsDictionary)
+  (data, end) = inflate(input, 2, limit)?
+  input.drop(end) is [a, b, c, d, *rest] else return Error(Truncated)
+  if U32.of_be_bytes(a, b, c, d) != adler32(data) return Error(ChecksumMismatch)
+  Ok({data, rest})
+)

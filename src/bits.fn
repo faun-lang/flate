@@ -1,0 +1,78 @@
+# Reads and writes of bits, the least significant of each byte first.
+
+export {peek, bits, bit_width, reversed, Writer}
+
+# The next bits from bit `at` on, the first of them the least significant. At
+# least 57 are right, and those past the end are zero.
+peek : (List(U8), Nat) -> U64
+peek(bytes, at) -> load(bytes, at / 8) >> (at % 8)
+
+load : (List(U8), Nat) -> U64
+load(bytes, at)
+  if at + 8 <= bytes.size() then U64.of_le_bytes(
+    byte(bytes, at),
+    byte(bytes, at + 1),
+    byte(bytes, at + 2),
+    byte(bytes, at + 3),
+    byte(bytes, at + 4),
+    byte(bytes, at + 5),
+    byte(bytes, at + 6),
+    byte(bytes, at + 7),
+  )
+  else bytes.drop(at).fold_right(0, |last, word| (word << 8) | U64.of_u8(last))
+
+byte : (List(U8), Nat) -> U8
+byte(bytes, at) -> bytes.get(at).ok_or(0)
+
+# The low `count` bits of a word, up to 32.
+bits : (U64, Nat) -> Nat
+bits(word, count) -> (U32.wrap(word) & ((1 << count) - 1)).to_nat()
+expect bits(peek([0b10110100, 0b1], 2), 4) == 0b1101
+expect bits(peek([0b10110100, 0b1], 7), 2) == 0b11
+expect bits(peek([0xff], 4), 8) == 0b1111
+expect bits(peek([1, 2, 3, 4, 5, 6, 7, 8, 9], 8), 32) == 0x05040302
+
+# How many bits it takes to write `n`: 0 for 0, 3 for 4.
+bit_width : Nat -> Nat
+bit_width(n) -> 64 - U64.wrap(n).leading_zeros()
+expect [0, 1, 3, 4, 255, 256].map(bit_width) == [0, 1, 2, 3, 8, 9]
+
+# The low `count` bits in the opposite order.
+reversed : (U32, Nat) -> U32
+reversed(value, count) -> List.range(count).fold(0, |done, at|
+  (done << 1) | ((value >> at) & 1)
+)
+expect reversed(0b0011, 4) == 0b1100
+
+# Bits written one after another. The last few wait in a word until there are
+# enough of them for four bytes.
+Writer : {out: List(U8), word: U64, held: Nat}.(
+  empty : Writer
+  empty = Writer({out: [], word: 0, held: 0})
+
+  # Writes the low `count` bits of `value`, which has no others set. A write is
+  # of up to 32.
+  write : (Writer, U32, Nat) -> Writer
+  write(Writer({out, word, held}), value, count) -> (
+    word = word | (U64.of_u32(value) << held)
+    held = held + count
+    if held < 32 return Writer({out, word, held})
+    (a, b, c, d) = U32.wrap(word).to_le_bytes()
+    Writer({out: out.concat([a, b, c, d]), word: word >> 32, held: held - 32})
+  )
+
+  # Writes whole bytes, after zeros that fill the last one.
+  write_bytes : (Writer, List(U8)) -> Writer
+  write_bytes(writer, bytes) ->
+    Writer({out: writer.to_bytes().concat(bytes), word: 0, held: 0})
+
+  # Returns the bytes written, the last one filled with zeros.
+  to_bytes : Writer -> List(U8)
+  to_bytes(Writer({out, word, held})) -> (
+    (a, b, c, d) = U32.wrap(word).to_le_bytes()
+    out.concat([a, b, c, d].keep((held + 7) / 8))
+  )
+  expect Writer.empty.write(0b101, 3).write(0b11111111, 8).to_bytes()
+    == [0b11111101, 0b111]
+  expect Writer.empty.write(1, 1).write_bytes([7]).write(1, 1).to_bytes() == [1, 7, 1]
+)

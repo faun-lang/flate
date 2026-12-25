@@ -1,0 +1,259 @@
+# Gzip files with their names and times (RFC 1952).
+
+import hashes {crc32}
+import deflate {deflate, Level}
+import inflate {inflate, DecompressError}
+
+export {compress, members, Member, Header, read_member}
+
+# Compresses the bytes to a gzip file with one member.
+compress : (List(U8), Header, Level) -> List(U8)
+compress(data, header, level) -> write_header(header, level)
+  .concat(deflate(data, level))
+  .concat(little_endian(crc32(data)))
+  .concat(little_endian(U32.wrap(data.size())))
+expect (
+  header = Header.empty.with_name("a.txt".to_utf8())
+  members(compress("hi".to_utf8(), header, Default), 100)
+    == Ok([{header, data: "hi".to_utf8()}])
+)
+
+# Returns the members of a gzip file in order, at least one.
+#
+# Fails with `TooBig` if they have more than `limit` bytes of data together.
+# Zeros after the last member are ignored.
+members : (List(U8), Nat) -> Result(List(Member), DecompressError)
+members(input, limit) -> read_more(input, limit, [])
+
+# One of the compressed files that are joined in a gzip file.
+Member = {header: Header, data: List(U8)}
+
+# What a member says about its file. Every field may be missing.
+Header : {
+  name: Result(List(U8), [Missing]),
+  modified: Result(Timestamp, [Missing]),
+  comment: Result(List(U8), [Missing]),
+  extra: Result(List(U8), [Missing]),
+}.(
+  # The header with every field missing.
+  empty : Header
+  empty = Header({
+    name: Error(Missing),
+    modified: Error(Missing),
+    comment: Error(Missing),
+    extra: Error(Missing),
+  })
+  expect Header.empty.name() == Error(Missing)
+
+  # Returns the name of the file, in bytes of no certain encoding.
+  name : Header -> Result(List(U8), [Missing])
+  name(Header({name, *})) -> name
+  expect Header.empty.with_name("a.txt".to_utf8()).name() == Ok("a.txt".to_utf8())
+
+  # Sets the name of the file, up to the first zero byte in it.
+  with_name : (Header, List(U8)) -> Header
+  with_name(Header(header), name) -> Header({name: Ok(before_zero(name)), *header})
+  expect Header.empty.with_name(['a', 0, 'b']).name() == Ok(['a'])
+
+  # Returns when the file was last changed, to the second.
+  modified : Header -> Result(Timestamp, [Missing])
+  modified(Header({modified, *})) -> modified
+  expect Header.empty.with_modified(Timestamp.of_unix_seconds(9)).modified()
+    == Ok(Timestamp.of_unix_seconds(9))
+
+  # Sets when the file was last changed, rounded down to the second.
+  #
+  # The format has times from 1970 to 2106, without the first second. Any other
+  # leaves the field missing.
+  with_modified : (Header, Timestamp) -> Header
+  with_modified(Header(header), time) -> (
+    seconds = time.to_unix_nanoseconds() / 1000000000
+    modified = Nat.from_int(seconds) is (
+      Ok(count) if count > 0 & count < 1 << 32 then
+        Ok(Timestamp.of_unix_seconds(seconds))
+      _ then Error(Missing)
+    )
+    Header({modified, *header})
+  )
+  expect Header.empty.with_modified(Timestamp.of_unix_milliseconds(1500)).modified()
+    == Ok(Timestamp.of_unix_seconds(1))
+  expect Header.empty.with_modified(Timestamp.of_unix_seconds(-1)).modified()
+    == Error(Missing)
+
+  # Returns the comment, in bytes of no certain encoding.
+  comment : Header -> Result(List(U8), [Missing])
+  comment(Header({comment, *})) -> comment
+
+  # Sets the comment, up to the first zero byte in it.
+  with_comment : (Header, List(U8)) -> Header
+  with_comment(Header(header), comment) ->
+    Header({comment: Ok(before_zero(comment)), *header})
+  expect Header.empty.with_comment("draft".to_utf8()).comment()
+    == Ok("draft".to_utf8())
+
+  # Returns the extra field, which holds data for other programs.
+  extra : Header -> Result(List(U8), [Missing])
+  extra(Header({extra, *})) -> extra
+
+  # Sets the extra field, or returns `Error(TooBig)` for more than 65535 bytes.
+  with_extra : (Header, List(U8)) -> Result(Header, [TooBig])
+  with_extra(Header(header), extra)
+    if extra.size() > 65535 then Error(TooBig)
+    else Ok(Header({extra: Ok(extra), *header}))
+  expect Header.empty.with_extra(['B', 'C', 0, 0]).map(.extra())
+    == Ok(Ok(['B', 'C', 0, 0]))
+  expect Header.empty.with_extra(List.repeat(0, 65536)) == Error(TooBig)
+
+  # Returns whether two headers have the same fields.
+  equals : (Header, Header) -> Bool
+)
+
+write_header : (Header, Level) -> List(U8)
+write_header(Header({name, modified, comment, extra}), level) -> (
+  flags = flag(extra, 4) | flag(name, 8) | flag(comment, 16)
+  seconds = modified.map(|time| time.to_unix_nanoseconds() / 1000000000).ok_or(0)
+  # Says that the level was the slowest or the fastest.
+  speed = level is (
+    Smallest then 2
+    Fastest then 4
+    _ then 0
+  )
+  unknown_system = 255
+  [0x1f, 0x8b, 8, flags]
+    .concat(little_endian(U32.wrap(seconds)))
+    .concat([speed, unknown_system])
+    .concat(extra.map(with_size).ok_or([]))
+    .concat(name.map(.append(0)).ok_or([]))
+    .concat(comment.map(.append(0)).ok_or([]))
+)
+
+before_zero : List(U8) -> List(U8)
+before_zero(text) -> text.keep_while(|byte| byte != 0)
+
+flag : (Result(List(U8), [Missing]), U8) -> U8
+flag(field, bit) -> if field.is_ok() then bit else 0
+
+with_size : List(U8) -> List(U8)
+with_size(bytes) -> (
+  (a, b) = U16.wrap(bytes.size()).to_le_bytes()
+  [a, b].concat(bytes)
+)
+
+little_endian : U32 -> List(U8)
+little_endian(word) -> (
+  (a, b, c, d) = word.to_le_bytes()
+  [a, b, c, d]
+)
+
+read_more : (List(U8), Nat, List(Member)) -> Result(List(Member), DecompressError)
+read_more(input, limit, found) -> (
+  (member, rest) = read_member(input, limit)?
+  found = found.append(member)
+  if rest.all(|byte| byte == 0) return Ok(found)
+  if !starts_member(rest) return Error(TrailingData)
+  read_more(rest, limit - member.data.size(), found)
+)
+
+# Whether the bytes, which may be cut short, are those a member starts with.
+starts_member : List(U8) -> Bool
+starts_member(input) -> input is (
+  [] then True
+  [first] then first == 0x1f
+  [first, second, *] then first == 0x1f & second == 0x8b
+)
+
+# The member at the front, and the bytes after it.
+read_member : (List(U8), Nat) -> Result((Member, List(U8)), DecompressError)
+read_member(input, limit) -> (
+  (header, compressed) = read_header(input)?
+  (data, end) = inflate(compressed, 0, limit)?
+  compressed.drop(end) is [a, b, c, d, e, f, g, h, *rest] else return Error(Truncated)
+  if U32.of_le_bytes(a, b, c, d) != crc32(data) return Error(ChecksumMismatch)
+  if U32.of_le_bytes(e, f, g, h) != U32.wrap(data.size()) return Error(SizeMismatch)
+  Ok(({header, data}, rest))
+)
+
+read_header : List(U8) -> Result((Header, List(U8)), DecompressError)
+read_header(input) -> (
+  if !starts_member(input) return Error(BadHeader)
+  input is [_, _, method, flags, a, b, c, d, _, _, *fields] else return Error(Truncated)
+  # Deflate is the only method, and three flags are reserved.
+  if method != 8 | (flags & 0xe0) != 0 return Error(BadHeader)
+  seconds = U32.of_le_bytes(a, b, c, d)
+  modified =
+    if seconds == 0 then Error(Missing)
+    else Ok(Timestamp.of_unix_seconds(seconds.to_int()))
+  (extra, rest) = read_field(fields, (flags & 4) != 0, read_sized)?
+  (name, rest) = read_field(rest, (flags & 8) != 0, read_text)?
+  (comment, rest) = read_field(rest, (flags & 16) != 0, read_text)?
+  header = Header({name, modified, comment, extra})
+  if (flags & 2) == 0 return Ok((header, rest))
+  rest is [low, high, *compressed] else return Error(Truncated)
+  (first, second, _, _) = crc32(input.keep(input.size() - rest.size())).to_le_bytes()
+  if low != first | high != second return Error(ChecksumMismatch)
+  Ok((header, compressed))
+)
+
+read_field :
+  (List(U8), Bool, List(U8) -> Result((List(U8), List(U8)), DecompressError)) ->
+    Result((Result(List(U8), [Missing]), List(U8)), DecompressError)
+read_field(input, False, _) -> Ok((Error(Missing), input))
+read_field(input, True, read) -> read(input).map(|(field, rest)| (Ok(field), rest))
+
+read_sized : List(U8) -> Result((List(U8), List(U8)), DecompressError)
+read_sized(input) -> (
+  input is [low, high, *rest] else return Error(Truncated)
+  size = U16.of_le_bytes(low, high).to_nat()
+  if size > rest.size() then Error(Truncated) else Ok(rest.split_at(size))
+)
+
+read_text : List(U8) -> Result((List(U8), List(U8)), DecompressError)
+read_text(input) -> (
+  text = before_zero(input)
+  if text.size() == input.size() then Error(Truncated)
+  else Ok((text, input.drop(text.size() + 1)))
+)
+
+# What `gzip -n` writes for "hello".
+hello : List(U8)
+hello = [
+  0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x86,
+  0xa6, 0x10, 0x36, 5, 0, 0, 0,
+]
+
+expect members(hello, 5) == Ok([{header: Header.empty, data: "hello".to_utf8()}])
+expect [
+  (hello.set(0, 0x1e), BadHeader),
+  (hello.set(2, 7), BadHeader),
+  (hello.set(3, 0x20), BadHeader),
+  (hello.set(17, 0), ChecksumMismatch),
+  (hello.set(21, 6), SizeMismatch),
+  (hello.append(1), TrailingData),
+  (hello.append(0x1f), Truncated),
+].all(|(input, reason)| members(input, 5) == Error(reason))
+expect members(hello, 4) == Error(TooBig)
+
+# The limit is for all the members, and zeros may follow them.
+expect (
+  two = hello.concat(hello).concat([0, 0, 0])
+  members(two, 10).map(.size()) == Ok(2) & members(two, 9) == Error(TooBig)
+)
+
+expect (
+  full = Header.empty
+    .with_name("a.txt".to_utf8())
+    .with_comment("draft".to_utf8())
+    .with_modified(Timestamp.of_unix_seconds(1700000000))
+    .with_extra(['A', 'B', 0, 0])
+  full is Ok(header)
+    & members(compress([1, 2], header, Smallest), 2) == Ok([{header, data: [1, 2]}])
+)
+
+# A header's own checksum.
+expect (
+  header = [0x1f, 0x8b, 8, 2, 0, 0, 0, 0, 0, 3]
+  (a, b, _, _) = crc32(header).to_le_bytes()
+  rest = List.repeat(0, 9).prepend(3)
+  members(header.concat([a, b]).concat(rest), 0).is_ok()
+    & members(header.concat([a, b ^ 1]).concat(rest), 0) == Error(ChecksumMismatch)
+)

@@ -1,0 +1,179 @@
+# Decompresses DEFLATE (RFC 1951).
+#
+# The reader is a bit position in the input, and the output is the window that
+# matches copy from.
+
+import bits {peek, bits}
+import huffman {Code}
+import symbols {
+  Range, length_ranges, distance_ranges, length_order, fixed_literals, fixed_distances
+}
+
+export {inflate, DecompressError}
+
+# Every way that compressed data can be rejected.
+DecompressError = [
+  # The input ends before the data does.
+  Truncated,
+  # The input does not start as its format does, or sets a flag that the format
+  # reserves.
+  BadHeader,
+  # A zlib stream was compressed with a dictionary, which is not supported.
+  NeedsDictionary,
+  # A block has the reserved type, or gives a size that its check denies.
+  BadBlock,
+  # A Huffman code is not described properly, or the data has none of its codes.
+  BadCode,
+  # A match starts before the first byte.
+  BadDistance,
+  # The checksum is not the data's.
+  ChecksumMismatch,
+  # The size after the data is not the data's.
+  SizeMismatch,
+  # Other bytes follow the data.
+  TrailingData,
+  # The data is larger than the limit.
+  TooBig,
+]
+
+# The data of the stream that starts at byte `start`, and the byte after the
+# stream. Fails if the data is more than `limit` bytes.
+inflate : (List(U8), Nat, Nat) -> Result((List(U8), Nat), DecompressError)
+inflate(input, start, limit) -> (
+  start = start.min(input.size())
+  (out, end) = blocks({input, end: input.size() * 8, limit}, start * 8, [])?
+  Ok((out, (end + 7) / 8))
+)
+
+# What stays the same throughout a stream. `end` counts bits.
+Stream = {input: List(U8), end: Nat, limit: Nat}
+
+blocks : (Stream, Nat, List(U8)) -> Result((List(U8), Nat), DecompressError)
+blocks(stream, at, out) -> (
+  header = take(stream, at, 3)?
+  (out, at) = header / 2 is (
+    0 then stored(stream, at + 3, out)?
+    1 then symbols(stream, fixed?, at + 3, out)?
+    2 then (
+      (codes, start) = read_codes(stream, at + 3)?
+      symbols(stream, codes, start, out)?
+    )
+    _ then Error(BadBlock)?
+  )
+  if out.size() > stream.limit return Error(TooBig)
+  if header % 2 == 1 then Ok((out, at)) else blocks(stream, at, out)
+)
+
+# The next `count` bits, up to 32.
+take : (Stream, Nat, Nat) -> Result(Nat, DecompressError)
+take({input, end, *}, at, count)
+  if at + count > end then Error(Truncated)
+  else Ok(bits(peek(input, at), count))
+
+stored : (Stream, Nat, List(U8)) -> Result((List(U8), Nat), DecompressError)
+stored(stream, at, out) -> (
+  start = (at + 7) / 8
+  sizes = take(stream, start * 8, 32)?
+  size = sizes % 65536
+  if size + sizes / 65536 != 65535 return Error(BadBlock)
+  from = start + 4
+  if from + size > stream.input.size() return Error(Truncated)
+  Ok((out.concat(stream.input.slice(from, size)), (from + size) * 8))
+)
+
+Codes = {literals: Code, distances: Code}
+
+codes_of : (List(Nat), List(Nat)) -> Result(Codes, [BadCode])
+codes_of(literals, distances) -> Ok({
+  literals: Code.of_few_lengths(literals)?,
+  distances: Code.of_few_lengths(distances)?,
+})
+
+fixed : Result(Codes, [BadCode])
+fixed = codes_of(fixed_literals, fixed_distances)
+
+# The codes at the front of a block, and where its symbols start.
+read_codes : (Stream, Nat) -> Result((Codes, Nat), DecompressError)
+read_codes(stream, at) -> (
+  sizes = take(stream, at, 14)?
+  literal_count = sizes % 32 + 257
+  distance_count = sizes / 32 % 32 + 1
+  length_count = sizes / 1024 + 4
+  at = at + 14
+  code_lengths = length_order
+    .keep(length_count)
+    .with_index()
+    .try_fold(List.repeat(0, 19), |lengths, (index, symbol)|
+      take(stream, at + index * 3, 3).map(|length| lengths.set(symbol, length))
+    )?
+  code = Code.of_lengths(code_lengths)?
+  (lengths, at) = read_lengths(
+    stream, code, at + length_count * 3, literal_count + distance_count, []
+  )?
+  (literals, distances) = lengths.split_at(literal_count)
+  # A block that cannot say where it ends.
+  if literals.get(256) == Ok(0) return Error(BadCode)
+  Ok((codes_of(literals, distances)?, at))
+)
+
+read_lengths : (Stream, Code, Nat, Nat, List(Nat)) ->
+  Result((List(Nat), Nat), DecompressError)
+read_lengths(stream, code, at, count, lengths) -> (
+  if lengths.size() == count return Ok((lengths, at))
+  if lengths.size() > count return Error(BadCode)
+  word = peek(stream.input, at)
+  {symbol, length} = code.read(word)
+  symbol = symbol.to_nat()
+  at = at + length.to_nat()
+  if at > stream.end return Error(Truncated)
+  if symbol < 16 return read_lengths(stream, code, at, count, lengths.append(symbol))
+  (value, extra, least) = symbol is (
+    16 then (lengths.last().set_error(BadCode)?, 2, 3)
+    17 then (0, 3, 3)
+    _ then (0, 7, 11)
+  )
+  repeats = least + take(stream, at, extra)?
+  read_lengths(
+    stream, code, at + extra, count, lengths.concat(List.repeat(value, repeats))
+  )
+)
+
+# Reads literals and matches up to the end of the block. A word has enough bits
+# for a whole match: 15 and 5 for its length, and 15 and 13 for its distance.
+symbols : (Stream, Codes, Nat, List(U8)) -> Result((List(U8), Nat), DecompressError)
+symbols(stream, codes, at, out) -> (
+  word = peek(stream.input, at)
+  {symbol, length: used} = codes.literals.read(word)
+  symbol = symbol.to_nat()
+  after_symbol = at + used.to_nat()
+  if after_symbol > stream.end return Error(Truncated)
+  if symbol < 256 return
+    symbols(stream, codes, after_symbol, out.append(U8.wrap(symbol)))
+  if symbol == 256 return Ok((out, after_symbol))
+  lengths = length_ranges.get(symbol - 257).set_error(BadCode)?
+  (length, used) = read_range(word, used.to_nat(), lengths)
+  distance_entry = codes.distances.read(word >> used)
+  used = used + distance_entry.length.to_nat()
+  distances = distance_ranges.get(distance_entry.symbol.to_nat())
+  (distance, used) = read_range(word, used, distances.ok_or({base: 0, extra: 0}))
+  if at + used > stream.end return Error(Truncated)
+  if distances.is_error() return Error(BadCode)
+  if distance > out.size() return Error(BadDistance)
+  if out.size() + length > stream.limit return Error(TooBig)
+  symbols(stream, codes, at + used, copy(out, distance, length))
+)
+
+read_range : (U64, Nat, Range) -> (Nat, Nat)
+read_range(word, used, {base, extra}) ->
+  (base + bits(word >> used, extra), used + extra)
+
+# Appends the `length` bytes from `distance` back. A match longer than its
+# distance repeats, and what it has written so far repeats as well.
+copy : (List(U8), Nat, Nat) -> List(U8)
+copy(out, distance, length) -> (
+  start = out.size() - distance
+  if length <= distance then out.concat(out.slice(start, length))
+  else copy(out.concat(out.slice(start, distance)), 2 * distance, length - distance)
+)
+expect copy([1, 2, 3], 2, 7) == [1, 2, 3, 2, 3, 2, 3, 2, 3, 2]
+expect copy([1, 2, 3], 3, 2) == [1, 2, 3, 1, 2]

@@ -1,0 +1,566 @@
+# Zip archives (PKWARE's APPNOTE), with files that are stored or compressed
+# with DEFLATE.
+
+import hashes {crc32}
+import deflate {deflate, Level}
+import inflate {inflate, DecompressError}
+
+export {zip, unzip, UnzipError, Entry, Kind, DataError}
+
+# Writes an archive of the entries, in order.
+#
+# Entries from `unzip` are not compressed again. Two entries may have the same
+# path, though most programs then see only the last.
+zip : List(Entry) -> List(U8)
+zip(entries) -> (
+  (out, directory) = entries.fold(([], []), |(out, directory), entry| (
+    out.concat(local_part(entry)), directory.concat(directory_part(entry, out.size()))
+  ))
+  out
+    .concat(directory)
+    .concat(end_of_archive(entries.size(), directory.size(), out.size()))
+)
+expect unzip(zip([])) == Ok([])
+
+# Returns the entries of an archive in order, without decompressing them.
+#
+# Bytes before the archive are ignored, as in a program that extracts itself.
+# An archive is rejected if a path in it leads outside the folder it would be
+# extracted to, or if two entries share bytes, as they do in an archive built
+# to fill a disk.
+unzip : List(U8) -> Result(List(Entry), UnzipError)
+unzip(input) -> (
+  end = find_end(input)?
+  directory = input.slice(end.start, end.size)
+  read_entries(input.keep(end.start), end.offset, directory, end.count, [], [])
+)
+expect (
+  entry = Entry.file("notes/a.txt", "hello".to_utf8(), Default)
+  entry.try_map(|file| unzip(zip([file]))).map(.map(.path())) == Ok(["notes/a.txt"])
+)
+expect unzip("plain text".to_utf8()) == Error(NotZip)
+
+# Every way that an archive can be rejected.
+UnzipError = [
+  # The input does not end as an archive does. It may be cut short.
+  NotZip,
+  # The archive is one part of several.
+  Split,
+  # The list of entries is not where the archive says, or has another size.
+  BadDirectory,
+  # The entry is encrypted.
+  Encrypted(Str),
+  # An entry's data is not where the archive says, or has another path there.
+  BadEntry(Str),
+  # The path is empty, absolute, or has a `..`, or a zero byte.
+  InvalidPath(Str),
+  # Two entries share bytes. This is the later one.
+  Overlap(Str),
+]
+
+# Every way that reading an entry's data can fail.
+DataError = [
+  # The data is compressed with the method of this number in the format.
+  UnsupportedMethod(Nat),
+  # The data is damaged.
+  Corrupt(DecompressError),
+]
+
+# What an entry is. The data of a link is the path it leads to, which can be
+# outside the archive.
+Kind = [File, Directory, Link]
+
+# A file, a directory or a link in an archive.
+#
+# Its path is relative, with `/` between folders and none at the end. It never
+# leads outside the folder it starts in, but it can go through a link that does.
+Entry : {
+  path: Str,
+  kind: Kind,
+  permissions: Result(Nat, [Missing]),
+  modified: Result(Timestamp, [Missing]),
+  method: Nat,
+  method_flags: Nat,
+  checksum: U32,
+  size: Nat,
+  compressed: List(U8),
+}.(
+  # Returns a file, compressed if that makes it smaller.
+  #
+  # The path must be as `Entry` describes, at most 65534 bytes, and must not
+  # start with a drive such as `C:`. A `\` counts as a `/`, as on Windows.
+  file : (Str, List(U8), Level) -> Result(Entry, [InvalidPath(Str)])
+  file(path, data, level) -> (
+    if !is_valid_path(path) | path.ends_with("/") return Error(InvalidPath(path))
+    deflated = if level == Stored then data else deflate(data, level)
+    (method, compressed) =
+      if deflated.size() < data.size() then (8, deflated) else (0, data)
+    Ok(Entry({
+      path,
+      kind: File,
+      permissions: Error(Missing),
+      modified: Error(Missing),
+      method,
+      method_flags: 0,
+      checksum: crc32(data),
+      size: data.size(),
+      compressed,
+    }))
+  )
+  expect Entry.file("a.txt", "hello".to_utf8(), Default).map(.path()) == Ok("a.txt")
+  expect Entry.file("../a.txt", [], Default) == Error(InvalidPath("../a.txt"))
+
+  # Returns a directory. An archive need not have one for each folder that its
+  # files are in.
+  #
+  # The path is as for `Entry.file`, and may end in `/`.
+  directory : Str -> Result(Entry, [InvalidPath(Str)])
+  directory(path) -> (
+    if !is_valid_path(path) return Error(InvalidPath(path))
+    Ok(Entry({
+      path: path.drop_suffix("/"),
+      kind: Directory,
+      permissions: Error(Missing),
+      modified: Error(Missing),
+      method: 0,
+      method_flags: 0,
+      checksum: 0,
+      size: 0,
+      compressed: [],
+    }))
+  )
+  expect Entry.directory("notes/").map(.path()) == Ok("notes")
+
+  # Returns the path, such as `notes/a.txt`.
+  path : Entry -> Str
+  path(Entry({path, *})) -> path
+
+  # Returns whether the entry is a file, a directory or a link.
+  kind : Entry -> Kind
+  kind(Entry({kind, *})) -> kind
+  expect Entry.directory("notes").map(.kind()) == Ok(Directory)
+
+  # Returns the data, decompressed and checked.
+  data : Entry -> Result(List(U8), DataError)
+  data(Entry({method, checksum, size, compressed, *})) -> (
+    data = method is (
+      0 then compressed
+      8 then (
+        (data, end) = inflate(compressed, 0, size).map_error(|reason|
+          Corrupt(if reason == TooBig then SizeMismatch else reason)
+        )?
+        if end < compressed.size() return Error(Corrupt(TrailingData))
+        data
+      )
+      _ then Error(UnsupportedMethod(method))?
+    )
+    if data.size() != size return Error(Corrupt(SizeMismatch))
+    if crc32(data) != checksum then Error(Corrupt(ChecksumMismatch)) else Ok(data)
+  )
+  expect Entry.file("a.txt", "hello".to_utf8(), Default).map(.data())
+    == Ok(Ok("hello".to_utf8()))
+
+  # Returns how many bytes `data` has.
+  #
+  # The archive says so, and `data` fails if it is not true. Check it first when
+  # the archive is not trusted.
+  size : Entry -> Nat
+  size(Entry({size, *})) -> size
+  expect Entry.file("a.txt", "hello".to_utf8(), Default).map(.size()) == Ok(5)
+
+  # Returns how many bytes the data takes in the archive.
+  compressed_size : Entry -> Nat
+  compressed_size(Entry({compressed, *})) -> compressed.size()
+  expect Entry.file("a.txt", List.repeat('a', 100), Default).map(.compressed_size())
+    == Ok(5)
+
+  # Returns when the entry was last changed.
+  #
+  # Some archives only have the local time where they were made, in steps of two
+  # seconds. It is returned as if it were UTC.
+  modified : Entry -> Result(Timestamp, [Missing])
+  modified(Entry({modified, *})) -> modified
+
+  # Sets when the entry was last changed, rounded down to the second.
+  #
+  # The format has times from 1901 to 2107, and those after 2038 only in steps of
+  # two seconds. Any other is left out of the archive.
+  with_modified : (Entry, Timestamp) -> Entry
+  with_modified(Entry(entry), time) ->
+    Entry({modified: Ok(Timestamp.of_unix_seconds(seconds_of(time))), *entry})
+
+  # Returns the Unix permissions, such as `0b110100100` for `rw-r--r--`.
+  permissions : Entry -> Result(Nat, [Missing])
+  permissions(Entry({permissions, *})) -> permissions
+
+  # Sets the Unix permissions to the low nine bits of the number.
+  #
+  # Without them, a file is written as `rw-r--r--` and a directory as
+  # `rwxr-xr-x`.
+  with_permissions : (Entry, Nat) -> Entry
+  with_permissions(Entry(entry), permissions) ->
+    Entry({permissions: Ok(permissions % 512), *entry})
+  expect Entry.file("run.sh", [], Default)
+    .map(|file| file.with_permissions(0b111101101).permissions()) == Ok(Ok(0b111101101))
+
+  # Returns whether two entries are the same, compressed data included.
+  equals : (Entry, Entry) -> Bool
+)
+
+# The entry's data, after what a program reads that has no directory.
+local_part : Entry -> List(U8)
+local_part(entry is Entry({compressed, size, *})) -> (
+  sizes = if is_large(entry) then [size, compressed.size()] else []
+  extra = extra_fields(entry.modified(), sizes)
+  name = name_of(entry)
+  [0x50, 0x4b, 3, 4]
+    .concat(common_fields(entry, name.size(), extra.size()))
+    .concat(name)
+    .concat(extra)
+    .concat(compressed)
+)
+
+# The entry in the directory, for data at `offset`.
+directory_part : (Entry, Nat) -> List(U8)
+directory_part(entry is Entry({kind, permissions, compressed, size, *}), offset) -> (
+  sizes = if is_large(entry) then [size, compressed.size()] else []
+  offsets = if offset >= large then [offset] else []
+  extra = extra_fields(entry.modified(), sizes.concat(offsets))
+  name = name_of(entry)
+  (type, usual) = kind is (
+    File then (0x8000, 0b110100100)
+    Directory then (0x4000, 0b111101101)
+    Link then (0xa000, 0b111111111)
+  )
+  is_directory = (kind == Directory).to_nat()
+  attributes = ((type + permissions.ok_or(usual)) << 16) + 16 * is_directory
+  # Version 4.5 of the format, on Unix.
+  [0x50, 0x4b, 1, 2, 45, 3]
+    .concat(common_fields(entry, name.size(), extra.size()))
+    # No comment, disk 0, and nothing about the content.
+    .concat(List.repeat(0, 6))
+    .concat(little_endian(attributes, 4))
+    .concat(little_endian(offset.min(large), 4))
+    .concat(name)
+    .concat(extra)
+)
+
+# Whether a size does not fit its field.
+is_large : Entry -> Bool
+is_large(Entry({compressed, size, *})) -> compressed.size().max(size) >= large
+
+# The fields that an entry has in both places.
+common_fields : (Entry, Nat, Nat) -> List(U8)
+common_fields(entry is Entry(fields), name_size, extra_size) -> (
+  is_ascii = Str.is_ascii(fields.path.to_utf8())
+  flags = fields.method_flags + (if is_ascii then 0 else utf8_flag)
+  (time, date) = to_dos_time(fields.modified)
+  # The extra field must have both sizes or neither.
+  sizes =
+    if is_large(entry) then [large, large]
+    else [fields.compressed.size(), fields.size]
+  [
+    (45, 2),
+    (flags, 2),
+    (fields.method, 2),
+    (time, 2),
+    (date, 2),
+    (fields.checksum.to_nat(), 4),
+  ]
+    .concat(sizes.map(|size| (size, 4)))
+    .concat([(name_size, 2), (extra_size, 2)])
+    .flat_map(|(value, count)| little_endian(value, count))
+)
+
+# The path as an archive has it.
+name_of : Entry -> List(U8)
+name_of(Entry({path, kind, *})) ->
+  path.to_utf8().concat(if kind == Directory then ['/'] else [])
+
+# What a field of four bytes says when the number is in an extra field of eight.
+large : Nat
+large = 0xffffffff
+
+# The same for a field of two bytes.
+many : Nat
+many = 0xffff
+
+utf8_flag : Nat
+utf8_flag = 0x800
+
+is_valid_path : Str -> Bool
+is_valid_path(path) -> (
+  bytes = path.to_utf8()
+  parts = path.split("/").flat_map(|part| part.split("\\"))
+  is_absolute = parts.first() == Ok("") | bytes.get(1) == Ok(':')
+  !is_absolute & !parts.contains("..") & !bytes.contains(0) & bytes.size() < many
+)
+expect ["a", "a/b", "a/b/", "a..b/...", "./a", "é"].all(is_valid_path)
+expect ![
+  "", "/", "/a", "..", "a/../b", "\\a", "a\\..\\b", "C:\\a", "c:a", "a\u{0}"
+].any(is_valid_path)
+
+little_endian : (Nat, Nat) -> List(U8)
+little_endian(value, count) -> List.range(count).map(|at| U8.wrap(value >> (8 * at)))
+expect little_endian(0x010203, 4) == [3, 2, 1, 0]
+
+# The number in the `count` bytes from `at` on, where those past the end are
+# zero.
+number : (List(U8), Nat, Nat) -> Nat
+number(bytes, at, count) ->
+  bytes.slice(at, count).fold_right(0, |byte, total| total * 256 + byte.to_nat())
+expect number([9, 3, 2, 1], 1, 3) == 0x010203
+
+seconds_of : Timestamp -> Int
+seconds_of(time) -> time.to_unix_nanoseconds() / 1000000000
+
+digits : (List(U8), Nat, Nat) -> Nat
+digits(text, at, count) -> Nat.from_utf8(text.slice(at, count)).ok_or(0)
+
+# The time and the date of MS-DOS, in which years start at 1980. The first
+# moment stands for none.
+to_dos_time : Result(Timestamp, [Missing]) -> (Nat, Nat)
+to_dos_time(Error(_)) -> (0, 0x21)
+to_dos_time(Ok(time)) -> (
+  text = time.to_rfc3339().to_utf8()
+  year = digits(text, 0, 4)
+  is_in_range = text.get(4) == Ok('-') & year >= 1980 & year < 2108
+  if !is_in_range return (0, 0x21)
+  (
+    (digits(text, 11, 2) << 11) + (digits(text, 14, 2) << 5) + digits(text, 17, 2) / 2,
+    ((year - 1980) << 9) + (digits(text, 5, 2) << 5) + digits(text, 8, 2),
+  )
+)
+
+of_dos_time : (Nat, Nat) -> Result(Timestamp, [Missing])
+of_dos_time(0, 0x21) -> Error(Missing)
+of_dos_time(time, date) -> (
+  day = "${1980 + date / 512}-${two_digits(date / 32 % 16)}-${two_digits(date % 32)}"
+  (hour, minute, second) = (time / 2048, time / 32 % 64, time % 32 * 2)
+  clock = "${two_digits(hour)}:${two_digits(minute)}:${two_digits(second)}"
+  Timestamp.from_rfc3339("${day}T${clock}Z").set_error(Missing)
+)
+
+two_digits : Nat -> Str
+two_digits(value) -> if value < 10 then "0${value}" else "${value}"
+
+expect (
+  time = Timestamp.from_rfc3339("2024-02-29T13:14:16Z").set_error(Missing)
+  (clock, date) = to_dos_time(time)
+  time.is_ok() & of_dos_time(clock, date) == time
+)
+expect of_dos_time(0, 0) == Error(Missing)
+expect to_dos_time(Ok(Timestamp.unix_epoch)) == (0, 0x21)
+
+# Numbers too large for their fields, and the time in UTC.
+extra_fields : (Result(Timestamp, [Missing]), List(Nat)) -> List(U8)
+extra_fields(modified, numbers) -> (
+  sizes = extra_field(1, numbers.flat_map(|value| little_endian(value, 8)))
+  time = modified.map(seconds_of) is (
+    Ok(seconds) if seconds >= -0x80000000 & seconds < 0x80000000 then
+      extra_field(0x5455, [1].concat(little_endian(U32.wrap(seconds).to_nat(), 4)))
+    _ then []
+  )
+  sizes.concat(time)
+)
+
+extra_field : (Nat, List(U8)) -> List(U8)
+extra_field(_, []) -> []
+extra_field(id, bytes) ->
+  little_endian(id, 2).concat(little_endian(bytes.size(), 2)).concat(bytes)
+
+# The content of the extra field with an id.
+find_extra : (List(U8), Nat) -> Result(List(U8), [Missing])
+find_extra(extra, id) -> (
+  if extra.size() < 4 return Error(Missing)
+  size = number(extra, 2, 2)
+  if number(extra, 0, 2) == id then Ok(extra.slice(4, size))
+  else find_extra(extra.drop(4 + size), id)
+)
+expect find_extra(extra_fields(Ok(Timestamp.of_unix_seconds(5)), [7]), 0x5455)
+  == Ok([1, 5, 0, 0, 0])
+expect find_extra([1, 0, 9], 1) == Error(Missing)
+
+# What follows the directory: its size, where it starts, and how many entries it
+# has. Where these do not fit, a longer record comes first.
+end_of_archive : (Nat, Nat, Nat) -> List(U8)
+end_of_archive(count, size, start) -> (
+  is_large = count >= many | size >= large | start >= large
+  longer = if !is_large then [] else (
+    [0x50, 0x4b, 6, 6]
+      .concat(little_endian(44, 8))
+      .concat([45, 3, 45, 0])
+      .concat(List.repeat(0, 8))
+      .concat([count, count, size, start].flat_map(|value| little_endian(value, 8)))
+      # Where that record is, on disk 0 of 1.
+      .concat([0x50, 0x4b, 6, 7, 0, 0, 0, 0])
+      .concat(little_endian(start + size, 8))
+      .concat([1, 0, 0, 0])
+  )
+  longer
+    .concat([0x50, 0x4b, 5, 6, 0, 0, 0, 0])
+    .concat([count, count].flat_map(|value| little_endian(value.min(many), 2)))
+    .concat([size, start].flat_map(|value| little_endian(value.min(large), 4)))
+    .concat([0, 0])
+)
+
+# Where the directory is. The archive's own positions count from `offset`.
+End = {count: Nat, size: Nat, start: Nat, offset: Nat}
+
+find_end : List(U8) -> Result(End, UnzipError)
+find_end(input) -> (
+  if input.size() < 22 return Error(NotZip)
+  at = search_end(input, input.size() - 22, many)?
+  end = input.drop(at)
+  is_split = number(end, 4, 2) % many != 0 | number(end, 8, 2) != number(end, 10, 2)
+  if is_split return Error(Split)
+  short = {
+    count: number(end, 10, 2), size: number(end, 12, 4), stated: number(end, 16, 4)
+  }
+  longer = input.slice(at - 76, 76)
+  has_longer = at >= 76
+    & longer.keep(4) == [0x50, 0x4b, 6, 6]
+    & longer.slice(56, 4) == [0x50, 0x4b, 6, 7]
+  if has_longer return end_at(at - 76, {
+    count: number(longer, 32, 8),
+    size: number(longer, 40, 8),
+    stated: number(longer, 48, 8),
+  })
+  end_at(at, short)
+)
+
+# The directory ends at `at`. It starts later than stated if other bytes come
+# before the archive.
+end_at : (Nat, {count: Nat, size: Nat, stated: Nat}) -> Result(End, UnzipError)
+end_at(at, {count, size, stated})
+  if size + stated > at then Error(BadDirectory)
+  else Ok({count, size, start: at - size, offset: at - size - stated})
+
+# The last place that the end of an archive may start, with its comment in the
+# input. Comments have up to `left` bytes.
+search_end : (List(U8), Nat, Nat) -> Result(Nat, UnzipError)
+search_end(input, at, left) -> (
+  is_end = input.slice(at, 4) == [0x50, 0x4b, 5, 6]
+  if is_end & at + 22 + number(input, at + 20, 2) <= input.size() return Ok(at)
+  if at == 0 | left == 0 then Error(NotZip) else search_end(input, at - 1, left - 1)
+)
+
+# An entry's bytes, from its first to the one after its last.
+Span = {start: Nat, end: Nat, path: Str}
+
+# Reads the directory. `files` is what comes before it.
+read_entries : (List(U8), Nat, List(U8), Nat, List(Entry), List(Span)) ->
+  Result(List(Entry), UnzipError)
+read_entries(_, _, directory, 0, entries, spans) -> (
+  if !directory.is_empty() return Error(BadDirectory)
+  _ = spans.sort_on(.start).try_fold(0, |end, span|
+    if span.start < end then Error(Overlap(span.path)) else Ok(span.end)
+  )?
+  Ok(entries)
+)
+read_entries(files, offset, directory, left, entries, spans) -> (
+  (entry, span, rest) = read_entry(files, offset, directory)?
+  read_entries(
+    files, offset, rest, left - 1, entries.append(entry), spans.append(span)
+  )
+)
+
+read_entry : (List(U8), Nat, List(U8)) -> Result((Entry, Span, List(U8)), UnzipError)
+read_entry(files, offset, directory) -> (
+  if directory.keep(4) != [0x50, 0x4b, 1, 2] return Error(BadDirectory)
+  name_size = number(directory, 28, 2)
+  extra_size = number(directory, 30, 2)
+  total = 46 + name_size + extra_size + number(directory, 32, 2)
+  if total > directory.size() return Error(BadDirectory)
+  name = directory.slice(46, name_size)
+  path = decode(name)
+  if !is_valid_path(path) return Error(InvalidPath(path))
+  flags = number(directory, 8, 2)
+  # The data is encrypted, or parts of the headers are.
+  if (flags & 0x2041) != 0 return Error(Encrypted(path))
+  extra = directory.slice(46 + name_size, extra_size)
+  numbers = real_numbers(
+    [number(directory, 24, 4), number(directory, 20, 4), number(directory, 42, 4)],
+    find_extra(extra, 1).ok_or([]),
+  )
+  numbers is [size, compressed_size, stated] else return Error(BadEntry(path))
+  start = stated + offset
+  local = files.slice(start, 30)
+  data_start = start + 30 + name_size + number(local, 28, 2)
+  end = data_start + compressed_size
+  is_there = local.keep(4) == [0x50, 0x4b, 3, 4]
+    & number(local, 26, 2) == name_size
+    & files.slice(start + 30, name_size) == name
+    & end <= files.size()
+  if !is_there return Error(BadEntry(path))
+  attributes = number(directory, 38, 4) >> 16
+  # Only Unix and macOS write permissions.
+  has_permissions = [3, 19].contains(number(directory, 5, 1)) & attributes != 0
+  entry = Entry({
+    path: path.drop_suffix("/"),
+    kind:
+      if path.ends_with("/") then Directory
+      if has_permissions & attributes >> 12 == 0xa then Link
+      else File,
+    permissions: if has_permissions then Ok(attributes % 512) else Error(Missing),
+    modified: read_time(directory, extra),
+    method: number(directory, 10, 2),
+    # How to read some other methods.
+    method_flags: flags & 6,
+    checksum: U32.wrap(number(directory, 16, 4)),
+    size,
+    compressed: files.slice(data_start, compressed_size),
+  })
+  Ok((entry, {start, end, path}, directory.drop(total)))
+)
+
+# Each number that is too large for its field is the next in the extra field.
+real_numbers : (List(Nat), List(U8)) -> List(Nat)
+real_numbers(numbers, extra) -> (
+  (_, real) = numbers.map_with_state(extra, |left, value|
+    if value != large | left.size() < 8 then (left, value)
+    else (left.drop(8), number(left, 0, 8))
+  )
+  real
+)
+expect real_numbers([5, large, large], little_endian(1 << 32, 8)) == [5, 1 << 32, large]
+
+read_time : (List(U8), List(U8)) -> Result(Timestamp, [Missing])
+read_time(directory, extra) -> find_extra(extra, 0x5455) is (
+  Ok([flags, a, b, c, d, *]) if flags % 2 == 1 then (
+    seconds = U32.of_le_bytes(a, b, c, d).to_int()
+    Ok(Timestamp.of_unix_seconds(
+      if seconds < 0x80000000 then seconds else seconds - 0x100000000
+    ))
+  )
+  _ then of_dos_time(number(directory, 12, 2), number(directory, 14, 2))
+)
+
+# A name is in UTF-8, or else in the characters of the first IBM PC. Many
+# programs write UTF-8 without saying so.
+decode : List(U8) -> Str
+decode(name) -> Str.from_utf8(name).ok_or(name.map(pc_character).join(""))
+expect decode("é".to_utf8()) == "é"
+expect decode(['a', 0x82, 0xfe]) == "aé■"
+
+pc_character : U8 -> Str
+pc_character(byte) ->
+  if byte < 128 then Str.from_ascii([byte]).ok_or("")
+  else pc_characters.get(byte.to_nat() - 128).ok_or("\u{a0}")
+
+# Those from 128 to 254.
+pc_characters : List(Str)
+pc_characters = [
+  "Ç ü é â ä à å ç ê ë è ï î ì Ä Å É æ Æ ô ö ò û ù ÿ Ö Ü ¢ £ ¥ ₧ ƒ",
+  "á í ó ú ñ Ñ ª º ¿ ⌐ ¬ ½ ¼ ¡ « » ░ ▒ ▓ │ ┤ ╡ ╢ ╖ ╕ ╣ ║ ╗ ╝ ╜ ╛ ┐",
+  "└ ┴ ┬ ├ ─ ┼ ╞ ╟ ╚ ╔ ╩ ╦ ╠ ═ ╬ ╧ ╨ ╤ ╥ ╙ ╘ ╒ ╓ ╫ ╪ ┘ ┌ █ ▄ ▌ ▐ ▀",
+  "α ß Γ π Σ σ µ τ Φ Θ Ω δ ∞ φ ε ∩ ≡ ± ≥ ≤ ⌠ ⌡ ÷ ≈ ° ∙ · √ ⁿ ² ■",
+].flat_map(.words())
+
+# Sizes that need fields of eight bytes.
+expect (
+  file = Entry.file("a", [1, 2], Stored).map(.with_permissions(0))
+  file is Ok(Entry(fields)) else return False
+  huge = Entry({size: 5 << 30, *fields})
+  unzip([9].concat(zip([huge, Entry(fields)]))) == Ok([huge, Entry(fields)])
+)

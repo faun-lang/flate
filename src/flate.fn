@@ -1,0 +1,136 @@
+# Compresses and decompresses DEFLATE, zlib and gzip data.
+#
+# Import `flate.gzip` to read or write a gzip file's name and time, and
+# `flate.zip` for archives.
+#
+# Written in the most natural Faun spelling: where that runs slowly, the
+# compiler has a bug to fix.
+
+package {uses: {hashes: "../../hashes/src/hashes"}}
+
+import deflate {deflate, Level}
+import gzip
+import gzip {Header, compress: compress_gzip, members, read_member}
+import inflate {inflate, DecompressError}
+import zip
+import zlib {write_zlib, read_zlib}
+
+export {
+  compress,
+  decompress,
+  decompress_with_limit,
+  decompress_prefix,
+  Format,
+  Level,
+  DecompressError,
+  # Files
+  gzip,
+  zip,
+}
+
+# What surrounds the compressed data. `Deflate` is the data alone (RFC 1951),
+# `Zlib` adds a checksum (RFC 1950), and `Gzip` is a file as `gzip` writes it
+# (RFC 1952).
+#
+# The `deflate` encoding of HTTP is `Zlib`.
+Format = [Deflate, Zlib, Gzip]
+
+# Compresses the bytes, which `decompress` returns.
+#
+# `Stored` only wraps them. The other levels find more to compress the longer
+# they take: `Default` is the usual choice.
+compress : (List(U8), Format, Level) -> List(U8)
+compress(data, format, level) -> format is (
+  Deflate then deflate(data, level)
+  Zlib then write_zlib(data, level)
+  Gzip then compress_gzip(data, Header.empty, level)
+)
+expect compress("aaaaaaaaaa".to_utf8(), Deflate, Default) == [0x4b, 0x84, 0x03, 0x00]
+expect compress("hi".to_utf8(), Deflate, Stored) == [1, 2, 0, 0xfd, 0xff, 'h', 'i']
+
+# Returns the data that was compressed.
+#
+# The input must be in the format from its first byte to its last. A gzip file
+# may have several members, whose data is joined, and zeros after them. Never
+# fails with `TooBig`.
+#
+# A thousand times as many bytes may come out as went in. Use
+# `decompress_with_limit` for input that is not trusted.
+decompress : (List(U8), Format) -> Result(List(U8), DecompressError)
+decompress(input, format) -> decompress_with_limit(input, format, unlimited)
+expect decompress([0x4b, 0x84, 0x03, 0x00], Deflate) == Ok("aaaaaaaaaa".to_utf8())
+expect decompress([0x4b, 0x84, 0x03], Deflate) == Error(Truncated)
+expect decompress([0x4b, 0x84, 0x03, 0x00, 7], Deflate) == Error(TrailingData)
+expect decompress("plain text".to_utf8(), Gzip) == Error(BadHeader)
+
+# Returns the data that was compressed, or `Error(TooBig)` if it is more than
+# `limit` bytes.
+decompress_with_limit : (List(U8), Format, Nat) -> Result(List(U8), DecompressError)
+decompress_with_limit(input, Gzip, limit) ->
+  members(input, limit).map(.flat_map(.data))
+decompress_with_limit(input, format, limit) -> (
+  {data, rest} = decompress_prefix(input, format, limit)?
+  if rest.is_empty() then Ok(data) else Error(TrailingData)
+)
+expect decompress_with_limit([0x4b, 0x84, 0x03, 0x00], Deflate, 10)
+  == Ok("aaaaaaaaaa".to_utf8())
+expect decompress_with_limit([0x4b, 0x84, 0x03, 0x00], Deflate, 9) == Error(TooBig)
+
+# Returns the data that was compressed at the front of the input, and the bytes
+# after it. Fails with `TooBig` if the data is more than `limit` bytes.
+#
+# This reads a stream inside another format. It reads only the first member of a
+# gzip file.
+decompress_prefix : (List(U8), Format, Nat) ->
+  Result({data: List(U8), rest: List(U8)}, DecompressError)
+decompress_prefix(input, format, limit) -> format is (
+  Deflate then (
+    (data, end) = inflate(input, 0, limit)?
+    Ok({data, rest: input.drop(end)})
+  )
+  Zlib then read_zlib(input, limit)
+  Gzip then read_member(input, limit).map(|(member, rest)| {data: member.data, rest})
+)
+expect decompress_prefix([0x4b, 0x84, 0x03, 0x00, 7, 8], Deflate, 100)
+  == Ok({data: "aaaaaaaaaa".to_utf8(), rest: [7, 8]})
+
+# More than any memory.
+unlimited : Nat
+unlimited = 1 << 60
+
+samples : List(List(U8))
+samples = [
+  [],
+  "a".to_utf8(),
+  "abcabcabcabcabcabcabcabc".to_utf8(),
+  List.repeat(7, 600),
+  List.range(3000).map(|i| U8.wrap(i * i % 251)),
+  List.range(3000).map(|i| U8.wrap(i * i / 7 % 13)),
+]
+
+expect [Deflate, Zlib, Gzip].all(|format|
+  [Stored, Fastest, Default, Smallest].all(|level|
+    samples.all(|data| decompress(compress(data, format, level), format) == Ok(data))
+  )
+)
+
+# Whatever is cut off, the input is too short.
+expect [Deflate, Zlib, Gzip].all(|format| (
+  whole = compress("hello, hello, hello".to_utf8(), format, Default)
+  List.range(whole.size()).all(|size|
+    decompress(whole.keep(size), format) == Error(Truncated)
+  )
+))
+
+expect decompress([0x07], Deflate) == Error(BadBlock)
+expect decompress([1, 2, 0, 0xfd, 0xfe, 'h', 'i'], Deflate) == Error(BadBlock)
+expect decompress([0x4b, 0x04, 0x13, 0x00], Deflate) == Error(BadDistance)
+
+# What zlib writes for "hello".
+expect (
+  hello = [0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15]
+  decompress(hello, Zlib) == Ok("hello".to_utf8())
+    & decompress(hello.set(12, 0x16), Zlib) == Error(ChecksumMismatch)
+    & decompress(hello.set(1, 0x9d), Zlib) == Error(BadHeader)
+    & decompress(hello.set(1, 0xbb), Zlib) == Error(NeedsDictionary)
+)

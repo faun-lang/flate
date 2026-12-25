@@ -1,0 +1,48 @@
+# Bundles the library on every version tag, `vMAJOR.MINOR.PATCH`, and publishes the
+# bundle on that tag's release. A Faun package depends on it by the
+# bundle's URL, which names it by its hash and holds the tag's version.
+# The same tag publishes the library's documentation to GitHub Pages.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/faun
+      - run: faun test src/flate.fn
+      - id: bundle
+        run: |
+          faun bundle src/flate.fn -o dist
+          echo "file=$(ls dist)" >> "$GITHUB_OUTPUT"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/${{ steps.bundle.outputs.file }}
+        run: |
+          printf 'Depend on this release with:\n\n```ruby\npackage {\n  uses: {flate: "%s"},\n}\n```\n' "$URL" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.zst --title "$GITHUB_REF_NAME" --notes-file notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+  docs:
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/faun
+      - run: faun docs src/flate.fn -o site --deny-warnings
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

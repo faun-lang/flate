@@ -1,0 +1,45 @@
+# Compresses standard input to standard output, as `gzip -n` does, or
+# decompresses it with `-d`.
+#
+#     gzip [-d | -0 | -1 | -6 | -9] [--zlib | --raw] < input > output
+
+package {uses: {flate: "../src/flate"}}
+
+import faun.host {Host}
+import flate {compress, decompress, Format, Level}
+
+Task = [Compress(Level), Decompress]
+
+main!(host) -> host.exit!(run!(host) is (
+  Ok(_) then 0
+  Error(reason) then (
+    _ = host.stderr.write!("gzip: ${reason}\n".to_utf8())
+    1
+  )
+))
+
+run! : Host => _
+run!(host) -> (
+  args = host.args!().drop(1).try_map(Str.from_utf8)?
+  (task, format) = args.try_fold((Compress(Default), Gzip), read_option)?
+  input = host.stdin.read_all!()?
+  output = task is (
+    Compress(level) then compress(input, format, level)
+    Decompress then decompress(input, format)?
+  )
+  host.stdout.write!(output)
+)
+
+read_option : ((Task, Format), Str) -> Result((Task, Format), [UnknownOption(Str)])
+read_option((task, format), option) -> option is (
+  "-d" then Ok((Decompress, format))
+  "-0" then Ok((Compress(Stored), format))
+  "-1" then Ok((Compress(Fastest), format))
+  "-6" then Ok((Compress(Default), format))
+  "-9" then Ok((Compress(Smallest), format))
+  "--zlib" then Ok((task, Zlib))
+  "--raw" then Ok((task, Deflate))
+  _ then Error(UnknownOption(option))
+)
+expect ["-9", "--zlib"].try_fold((Compress(Default), Gzip), read_option)
+  == Ok((Compress(Smallest), Zlib))

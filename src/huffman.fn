@@ -1,0 +1,229 @@
+# Canonical Huffman codes, which their lengths describe.
+
+import bits {bits, reversed}
+
+export {Code, Encoding}
+
+# Entries for more bits take fewer codes the slow way, but every block builds
+# its own.
+quick_bits : Nat
+quick_bits = 10
+
+longest : Nat
+longest = 15
+
+# A code to read with. `entries` gives what the next `quick` bits start with. A
+# code longer than that has length 0 there, and is found from how many codes
+# there are of each length, and their symbols in order.
+Code : {quick: Nat, entries: List(Entry), counts: List(Nat), symbols: List(Nat)}.(
+  # Returns the code of the symbols whose lengths are given, where 0 leaves a
+  # symbol out.
+  #
+  # Fails if there are more codes than bits can tell apart, or if some bits
+  # start no code.
+  of_lengths : List(Nat) -> Result(Code, [BadCode])
+  of_lengths(lengths) -> (
+    counts = counts_of(lengths)
+    if unused(counts) != Ok(0) return Error(BadCode)
+    Ok(build(lengths, counts))
+  )
+
+  # Returns the code, which may also be a lone code of one bit or have none.
+  of_few_lengths : List(Nat) -> Result(Code, [BadCode])
+  of_few_lengths(lengths) -> (
+    counts = counts_of(lengths)
+    left = unused(counts)?
+    if left > 0 & lengths.any(|length| length > 1) return Error(BadCode)
+    Ok(build(lengths, counts))
+  )
+
+  # Returns the symbol that the bits start with and the length of its code.
+  #
+  # Bits that start no code give `no_symbol`.
+  read : (Code, U64) -> Entry
+  read(Code({quick, entries, counts, symbols}), word) -> (
+    entry = entries.get(bits(word, quick)).ok_or(gap)
+    if entry.length > 0 then entry
+    else read_long(word, counts, symbols, 1, 0, 0, 0)
+  )
+)
+
+Entry = {symbol: U16, length: U8}
+
+# More than any code has, and as long as the shortest code, which is how many
+# bits it takes to see that there is none.
+gap : Entry
+gap = {symbol: 0xffff, length: 1}
+
+long : Entry
+long = {symbol: 0, length: 0}
+
+counts_of : List(Nat) -> List(Nat)
+counts_of(lengths) -> lengths.fold(List.repeat(0, longest + 1), |counts, length|
+  counts.update(length, |count| count + 1)
+)
+
+# How many more codes of the longest length there could be.
+unused : List(Nat) -> Result(Nat, [BadCode])
+unused(counts) -> counts.drop(1).try_fold(1, |left, count|
+  (left * 2).checked_sub(count).set_error(BadCode)
+)
+expect unused(counts_of([1, 2, 2])) == Ok(0)
+expect unused(counts_of([1, 1, 1])) == Error(BadCode)
+expect unused(counts_of([1])) == Ok(1 << 14)
+
+# The first code of each length.
+first_codes : List(Nat) -> List(U32)
+first_codes(counts) -> [
+  0, *counts.set(0, 0).running_fold(0, |code, count| (code + U32.wrap(count)) << 1)
+]
+expect first_codes(counts_of([2, 1, 3, 3])).keep(4) == [0, 0, 0b10, 0b110]
+
+# Each symbol that has a code, with its length and its bits as they are read.
+codes_of : (List(Nat), List(Nat)) -> List({symbol: Nat, length: Nat, code: U32})
+codes_of(lengths, counts) -> (
+  (_, codes) = lengths
+    .with_index()
+    .fold((first_codes(counts), []), |(next, codes), (symbol, length)|
+      if length == 0 then (next, codes) else (
+        code = next.get(length).ok_or(0)
+        (
+          next.set(length, code + 1),
+          codes.append({symbol, length, code: reversed(code, length)}),
+        )
+      )
+    )
+  codes
+)
+
+build : (List(Nat), List(Nat)) -> Code
+build(lengths, counts) -> (
+  quick = lengths.max().ok_or(0).min(quick_bits)
+  size = 1 << quick
+  codes = codes_of(lengths, counts)
+  entries = codes.fold(List.repeat(gap, size), |entries, {symbol, length, code}|
+    if length > quick then entries.set(code.to_nat() % size, long)
+    else (
+      entry = {symbol: U16.wrap(symbol), length: U8.wrap(length)}
+      fill(entries, code.to_nat(), 1 << length, entry)
+    )
+  )
+  symbols =
+    if quick < quick_bits then []
+    else codes.sort_on(.length).map(.symbol)
+  Code({quick, entries, counts, symbols})
+)
+
+# Every entry from `at` on, `step` apart.
+fill : (List(Entry), Nat, Nat, Entry) -> List(Entry)
+fill(entries, at, step, entry)
+  if at < entries.size() then fill(entries.set(at, entry), at + step, step, entry)
+  else entries
+
+# Reads a bit at a time: `code` is the bits so far, `first` the first code of
+# `length` bits, and `shorter` how many codes are shorter.
+read_long : (U64, List(Nat), List(Nat), Nat, Nat, Nat, Nat) -> Entry
+read_long(word, counts, symbols, length, code, first, shorter) -> (
+  code = code + bits(word >> (length - 1), 1)
+  counts.get(length) is Ok(count) else return gap
+  if code < first + count then {
+    symbol: U16.wrap(symbols.get(shorter + code - first).ok_or(0)),
+    length: U8.wrap(length),
+  }
+  else read_long(
+    word, counts, symbols, length + 1, code * 2, (first + count) * 2, shorter + count
+  )
+)
+
+# A code to write with: the length and the bits of each symbol, both 0 where it
+# has no code.
+Encoding : List({length: U8, code: U32}).(
+  # Returns the code whose lengths are given.
+  of_lengths : List(Nat) -> Encoding
+  of_lengths(lengths) -> Encoding(
+    codes_of(lengths, counts_of(lengths)).fold(
+      List.repeat({length: 0, code: 0}, lengths.size()),
+      |codes, {symbol, length, code}|
+        codes.set(symbol, {length: U8.wrap(length), code}),
+    )
+  )
+
+  get : (Encoding, Nat) -> {length: U8, code: U32}
+  get(Encoding(codes), symbol) -> codes.get(symbol).ok_or({length: 0, code: 0})
+
+  # Returns the lengths of the shortest code for symbols that occur as often as
+  # the counts say, with none longer than `limit` bits.
+  #
+  # At least two symbols have a code, as some decoders need.
+  lengths : (List(Nat), Nat) -> List(Nat)
+  lengths(counts, limit) -> merged_lengths(
+    [0, 1].fold(counts, |padded, symbol|
+      if padded.count(|count| count > 0) >= 2 then padded
+      else padded.update(symbol, |count| count.max(1))
+    ),
+    limit,
+  )
+  expect Encoding.lengths([1, 1, 0, 2, 4], 15) == [3, 3, 0, 2, 1]
+  expect Encoding.lengths([0, 0, 5, 0], 15) == [1, 0, 1, 0]
+)
+
+# Merges packages: a length of one more bit is a coin worth half as much, and
+# each symbol buys the cheapest.
+merged_lengths : (List(Nat), Nat) -> List(Nat)
+merged_lengths(counts, limit) -> (
+  symbols = counts
+    .with_index()
+    .keep_if(|(_, count)| count > 0)
+    .sort_on(|(_, count)| count)
+  coins = symbols.map(|(_, count)| {cost: count, is_symbol: True})
+  rows = List.range(limit - 1).fold([coins], |rows, _|
+    rows.append(merge(coins, packages(rows.last().ok_or([]), []), []))
+  )
+  (_, lengths) = rows.fold_right(
+    (2 * symbols.size() - 2, List.repeat(0, counts.size())),
+    |row, (taken, lengths)| (
+      bought = row.keep(taken).count(.is_symbol)
+      longer = symbols.keep(bought).fold(lengths, |longer, (symbol, _)|
+        longer.update(symbol, |length| length + 1)
+      )
+      (2 * (taken - bought), longer)
+    ),
+  )
+  lengths
+)
+
+# One symbol's next bit, or two coins of the row before.
+Coin = {cost: Nat, is_symbol: Bool}
+
+packages : (List(Coin), List(Coin)) -> List(Coin)
+packages([a, b, *rest], out) ->
+  packages(rest, out.append({cost: a.cost + b.cost, is_symbol: False}))
+packages(_, out) -> out
+
+merge : (List(Coin), List(Coin), List(Coin)) -> List(Coin)
+merge([], right, out) -> out.concat(right)
+merge(left, [], out) -> out.concat(left)
+merge(left is [a, *after_a], right is [b, *after_b], out)
+  if a.cost <= b.cost then merge(after_a, right, out.append(a))
+  else merge(left, after_b, out.append(b))
+
+# Fibonacci counts would give the longest codes.
+expect (
+  lengths = Encoding.lengths([1, 1, 2, 3, 5, 8, 13, 21, 34, 55], 4)
+  lengths.all(|length| length <= 4) & unused(counts_of(lengths)) == Ok(0)
+)
+
+# What an encoding writes, a code reads, for codes on both sides of
+# `quick_bits`.
+expect (
+  counts = List.range(20).map(|symbol| 1 << symbol)
+  lengths = Encoding.lengths(counts, 15)
+  encoding = Encoding.of_lengths(lengths)
+  Code.of_lengths(lengths) is Ok(code) & List.range(20).all(|symbol| (
+    {length, code: written} = encoding.get(symbol)
+    code.read(U64.of_u32(written)) == {symbol: U16.wrap(symbol), length}
+  ))
+)
+expect Code.of_lengths([1]).is_error() & Code.of_few_lengths([2, 2]).is_error()
+expect Code.of_few_lengths([0, 1]).map(|code| (code.read(0).symbol, code.read(1)))
+  == Ok((1, gap))

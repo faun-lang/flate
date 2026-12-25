@@ -1,0 +1,187 @@
+# Splits data into literals and matches of bytes seen before.
+
+import bits {peek, bit_width}
+
+export {Match, Block, Effort, Chains}
+
+# A match, and how many literals come before it.
+Match = {literals: Nat, length: Nat, distance: Nat}
+
+# The matches from where a block starts. After the last are literals, up to
+# `end`.
+Block = {matches: List(Match), end: Nat}
+
+# How much to search. A search tries up to `tries` places, and ends at a match
+# of `nice` bytes. A match of `lazy` bytes is taken, where a shorter one waits
+# for a longer one at the next position, which is searched for less when the
+# match has `good` bytes. `is_sparse` leaves out positions that are unlikely to
+# be worth their time.
+Effort = {tries: Nat, nice: Nat, lazy: Nat, good: Nat, is_sparse: Bool}
+
+window : Nat
+window = 32768
+
+longest_match : Nat
+longest_match = 258
+
+# More symbols share their code's description, and fewer have a code that suits
+# them better.
+block_symbols : Nat
+block_symbols = 16384
+
+Found = {length: Nat, distance: Nat}
+
+none : Found
+none = {length: 0, distance: 0}
+
+# The latest position with each hash, and for each position the one before it
+# with the same hash. They count from 1, and 0 is none. The positions below
+# `next` are entered. Bounds of `input.size()` keep positions in a machine word.
+Chains : {
+  input: List(U8),
+  effort: Effort,
+  log: Nat,
+  heads: List(Nat),
+  previous: List(Nat),
+  next: Nat,
+}.(
+  start : (List(U8), Effort) -> Chains
+  start(input, effort) -> (
+    log = bit_width(input.size()).min(15)
+    Chains({
+      input,
+      effort,
+      log,
+      heads: List.repeat(0, 1 << log),
+      previous: List.repeat(0, input.size().min(window)),
+      next: 0,
+    })
+  )
+
+  # Splits the block that starts at `at`, after the blocks before it.
+  block : (Chains, Nat) -> (Block, Chains)
+  block(chains, at) -> chains.search(at, at, [], 0)
+
+  # `anchor` is the end of the last match, and `count` how many symbols there
+  # are before it.
+  search : (Chains, Nat, Nat, List(Match), Nat) -> (Block, Chains)
+  search(chains, at, anchor, matches, count) -> (
+    size = chains.input.size()
+    if at >= size | count + (at - anchor) >= block_symbols return
+      ({matches, end: at.min(size)}, chains)
+    (found, chains) = chains.longest(at, none)
+    if found.length == 0 return (
+      stride = if chains.effort.is_sparse then 1 + (at - anchor) / 64 else 1
+      chains.search(at + stride, anchor, matches, count)
+    )
+    (at, {length, distance}, chains) = chains.improved(at, found)
+    literals = at - anchor
+    end = at + length
+    skipped = if chains.effort.is_sparse then chains.skip_to(end - 1) else chains
+    skipped.search(
+      end, end, matches.append({literals, length, distance}), count + literals + 1
+    )
+  )
+
+  # Moves on for as long as the next position has a longer match.
+  improved : (Chains, Nat, Found) -> (Nat, Found, Chains)
+  improved(chains, at, found) -> (
+    if found.length >= chains.effort.lazy return (at, found, chains)
+    (better, chains) = chains.longest(at + 1, found)
+    if better.length > found.length then
+      chains.improved((at + 1).min(chains.input.size()), better)
+    else (at, found, chains)
+  )
+
+  # The longest match at `at`, if it is longer than the one found before.
+  longest : (Chains, Nat, Found) -> (Found, Chains)
+  longest(chains, at, before) -> (
+    (place, chains) = chains.enter(at)
+    {input, effort, previous, *} = chains.fields()
+    most = longest_match.min(input.size() - at)
+    if most < 3 return (none, chains)
+    tries = if before.length >= effort.good then effort.tries / 4 else effort.tries
+    range = {input, previous, at, most, nice: effort.nice.min(most)}
+    best = {length: before.length.max(2), distance: 0}
+    found = best_of(range, place, tries, best)
+    # Three literals are shorter than a match so far back.
+    is_far = found.length == 3 & found.distance > 4096
+    (if found.distance == 0 | is_far then none else found, chains)
+  )
+
+  fields : Chains -> {input: List(U8), effort: Effort, previous: List(Nat)}
+  fields(Chains({input, effort, previous, *})) -> {input, effort, previous}
+
+  # Enters the positions up to `at`, and returns the place before it with the
+  # same hash.
+  enter : (Chains, Nat) -> (Nat, Chains)
+  enter(Chains({input, effort, log, heads, previous, next}), at) -> (
+    key = hash(input, next, log)
+    before = heads.get(key).ok_or(0)
+    chains = Chains({
+      input,
+      effort,
+      log,
+      heads: heads.set(key, next + 1),
+      previous: previous.set(next % window, before),
+      next: (next + 1).min(input.size()),
+    })
+    if next >= at then (before, chains) else chains.enter(at)
+  )
+
+  skip_to : (Chains, Nat) -> Chains
+  skip_to(Chains(chains), at) ->
+    Chains({next: chains.next.max(at).min(chains.input.size()), *chains})
+)
+
+# The top `log` bits of a product that depend on three bytes.
+hash : (List(U8), Nat, Nat) -> Nat
+hash(input, at, log) ->
+  (((peek(input, at * 8) << 40) * 0xcf1bbcdcb7a56463) >> (64 - log)).to_nat()
+
+# A search for a match at `at` of up to `most` bytes.
+Range = {input: List(U8), previous: List(Nat), at: Nat, most: Nat, nice: Nat}
+
+# Follows a chain from `place`, which counts from 1.
+best_of : (Range, Nat, Nat, Found) -> Found
+best_of(_, 0, _, best) -> best
+best_of(_, _, 0, best) -> best
+best_of(range is {input, previous, at, most, nice}, place, tries, best) -> (
+  from = place - 1
+  # Older places have given way to newer ones.
+  if from >= at | from + window <= at return best
+  # A longer match also has the three bytes that end after the best one.
+  end = best.length - 2
+  length =
+    if (load(input, from + end) ^ load(input, at + end)) << 40 != 0 then 0
+    else matching(input, from, at, 0, most)
+  best = if length > best.length then {length, distance: at - from} else best
+  if best.length >= nice then best
+  else best_of(range, previous.get(from % window).ok_or(0), tries - 1, best)
+)
+
+# How many bytes from `from` and from `at` on are equal, up to `most`.
+matching : (List(U8), Nat, Nat, Nat, Nat) -> Nat
+matching(input, from, at, count, most) -> (
+  if count >= most return most
+  difference = load(input, from + count) ^ load(input, at + count)
+  if difference == 0 then matching(input, from, at, count + 8, most)
+  else (count + difference.trailing_zeros() / 8).min(most)
+)
+expect matching([1, 2, 3, 1, 2, 3, 1, 2], 0, 3, 0, 5) == 5
+expect matching([1, 2, 3, 1, 2, 4], 0, 3, 0, 3) == 2
+
+load : (List(U8), Nat) -> U64
+load(input, at) -> peek(input, at * 8)
+
+expect (
+  data = "abcdeabcdeabcdeX, abcdeX".to_utf8()
+  effort = {tries: 8, nice: 258, lazy: 258, good: 258, is_sparse: False}
+  (block, _) = Chains.start(data, effort).block(0)
+  block == {
+    matches: [
+      {literals: 5, length: 10, distance: 5}, {literals: 3, length: 6, distance: 8}
+    ],
+    end: 24,
+  }
+)

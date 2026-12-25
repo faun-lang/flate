@@ -1,0 +1,32 @@
+# Writes an archive of the files that are named to standard output.
+#
+#     zip FILE... > archive.zip
+
+package {uses: {flate: "../src/flate"}}
+
+import faun {close_after!}
+import faun.host {Files, Host}
+import flate.zip {zip, Entry}
+
+main!(host) -> host.exit!(run!(host) is (
+  Ok(_) then 0
+  Error(reason) then (
+    _ = host.stderr.write!("zip: ${reason}\n".to_utf8())
+    1
+  )
+))
+
+run! : Host => _
+run!(host) -> (
+  paths = host.args!().drop(1).try_map(Str.from_utf8)?
+  entries = read_files!(host.files, paths, [])?
+  host.stdout.write!(zip(entries))
+)
+
+read_files! : (Files, List(Str), List(Entry)) => Result(List(Entry), _)
+read_files!(_, [], entries) -> Ok(entries)
+read_files!(files, [path, *rest], entries) -> (
+  data = close_after!(files.open!(path)?, .read_all!())?
+  entry = Entry.file(path, data, Default)?
+  read_files!(files, rest, entries.append(entry))
+)
