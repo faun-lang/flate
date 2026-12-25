@@ -39,6 +39,9 @@ For data that only your own programs read,
 - **Entries are decompressed when their data is asked for.** Listing a large
   archive is cheap, one damaged entry does not hide the others, and an entry
   moves to another archive without being compressed again.
+- **There is no strategy to choose.** zlib has one for filtered images, where
+  short matches take more bits than what they stand for. Here every match is
+  weighed against its literals, so such data needs no setting.
 - **The same input gives the same output.** No time is written unless you set
   one.
 
@@ -61,16 +64,16 @@ programs, in `libraries/flate`.
 
 | Work                 | Server log | Words | Image rows |
 | -------------------- | ---------: | ----: | ---------: |
-| Decompress           |       1.2x |  1.3x |       1.2x |
-| Compress, `Fastest`  |       2.1x |  2.6x |       1.9x |
-| Compress, `Default`  |       0.9x |  1.2x |       1.3x |
-| Compress, `Smallest` |       1.0x |  1.2x |       1.6x |
+| Decompress           |       1.2x |  1.3x |       1.1x |
+| Compress, `Fastest`  |       1.9x |  3.0x |       2.8x |
+| Compress, `Default`  |       0.7x |  1.3x |       1.8x |
+| Compress, `Smallest` |       1.2x |  1.3x |       2.0x |
 | Read an archive      |       1.6x |       |            |
-| Write an archive     |       1.0x |       |            |
+| Write an archive     |       1.1x |       |            |
 
-The log and the words are 4% and 8% smaller from `Fastest` than from flate2's
-level 1, which searches less. The log is 6% larger from `Default` than from
-level 6. The other sizes differ by about 1% or less.
+The output is not the same size. `Fastest` searches more than flate2's level 1,
+and its output is 10% to 17% smaller. That of `Default` is 6% smaller for the
+image rows, 4% larger for the log and the same for the words.
 
 ## How to add to your project
 

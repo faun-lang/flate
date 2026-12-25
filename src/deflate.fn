@@ -31,16 +31,45 @@ deflate(data, level) -> level is (
 
 compress : (List(U8), Effort) -> List(U8)
 compress(data, effort) ->
-  blocks(Writer.empty, data, 0, Chains.start(data, effort)).to_bytes()
+  blocks(
+    Writer.empty, data, 0, cost_of_bytes(data), Chains.start(data, effort)
+  ).to_bytes()
 
-blocks : (Writer, List(U8), Nat, Chains) -> Writer
-blocks(writer, data, start, chains) -> (
-  (block, chains) = chains.block(start)
+blocks : (Writer, List(U8), Nat, Nat, Chains) -> Writer
+blocks(writer, data, start, literal_cost, chains) -> (
+  (block, chains) = chains.block(start, literal_cost)
   is_last = block.end == data.size()
   content = data.slice(start, block.end - start)
-  writer = write_block(writer, content, block.matches, is_last)
-  if is_last then writer else blocks(writer, data, block.end, chains)
+  counts = count_symbols(content, block.matches)
+  lengths = {
+    literals: Encoding.lengths(counts.literals, 15),
+    distances: Encoding.lengths(counts.distances, 15),
+  }
+  writer = write_block(writer, content, block.matches, counts, lengths, is_last)
+  if is_last return writer
+  unmatched_cost = mean_length(counts.literals.keep(256), lengths.literals)
+  next_cost = (unmatched_cost + cost_of_bytes(data.drop(block.end))) / 2
+  blocks(writer, data, block.end, next_cost, chains)
 )
+
+# What a literal takes, in hundredths of a bit, if the block that the data starts
+# with has no matches. Describing their code takes some 400 bits. This is too
+# little for text, so later blocks also go by the literals of the one before.
+cost_of_bytes : List(U8) -> Nat
+cost_of_bytes(data) -> (
+  sample = data.keep(16384)
+  counts = count_literals(List.repeat(0, 256), sample)
+  description = 40000 / sample.size().max(1)
+  (mean_length(counts, Encoding.lengths(counts, 15)) + description).min(800)
+)
+
+# The mean length of the symbols' codes, in hundredths of a bit.
+mean_length : (List(Nat), List(Nat)) -> Nat
+mean_length(counts, lengths) -> (
+  total = counts.sum()
+  if total == 0 then 800 else weighted(counts, lengths) * 100 / total
+)
+expect mean_length([1, 3], [2, 1]) == 125
 
 # Blocks of up to 65535 bytes as they are.
 stored : (Writer, List(U8), Bool) -> Writer
@@ -59,14 +88,10 @@ stored(writer, data, is_last) -> (
 # A number for each symbol: how often it occurs, or how long its code is.
 Symbols = {literals: List(Nat), distances: List(Nat)}
 
-# Writes a block whichever way is shortest.
-write_block : (Writer, List(U8), List(Match), Bool) -> Writer
-write_block(writer, data, matches, is_last) -> (
-  counts = count_symbols(data, matches)
-  lengths = {
-    literals: Encoding.lengths(counts.literals, 15),
-    distances: Encoding.lengths(counts.distances, 15),
-  }
+# Writes a block whichever way is shortest. The symbols are how often each occurs,
+# and how long the codes made for them are.
+write_block : (Writer, List(U8), List(Match), Symbols, Symbols, Bool) -> Writer
+write_block(writer, data, matches, counts, lengths, is_last) -> (
   description = describe(lengths)
   own_size = description.size + size_of(counts, lengths)
   fixed = {literals: fixed_literals, distances: fixed_distances}
